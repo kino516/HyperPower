@@ -66,6 +66,7 @@ import InfoRow from "../components/InfoRow.vue";
 import SafeSlider from "../components/SafeSlider.vue";
 import * as api from "../api";
 import { f0, f1, thermalPairValid } from "../format";
+import { shouldShowTightenPower } from "../thermal-law";
 import { perfMark } from "../perf";
 import { refresh, sysState } from "../stores/sys";
 import type {
@@ -476,7 +477,10 @@ const rampEndTemp = computed(() =>
 const POWER_STEP_W = 1;
 
 
-/** 温度超过收紧点后，把充电功率压到的值（W）；0 = 降到本机最低（无法真正停充） */
+/** 温度超过收紧点后，把充电功率压到的值（W）；0 = 本机最低可生效值（约 3 W），不等于停止充电。 */
+const showTightenPower = computed(() =>
+  shouldShowTightenPower(thermal.value?.control_law),
+);
 const power = computed(
   () => pendingPower.value ?? thermal.value?.tighten_power_w ?? 0,
 );
@@ -550,6 +554,7 @@ const dirtyRamp = computed(
 );
 const dirtyPower = computed(
   () =>
+    showTightenPower.value &&
     pendingPower.value !== null &&
     pendingPower.value !== thermal.value?.tighten_power_w,
 );
@@ -598,7 +603,7 @@ async function applyThermal(): Promise<void> {
   if (rs !== thermal.value?.ramp_span) {
     pairs.push(["thermal.ramp_span", String(rs)]);
   }
-  if (p !== thermal.value?.tighten_power_w) {
+  if (showTightenPower.value && p !== thermal.value?.tighten_power_w) {
     pairs.push(["thermal.tighten_power_w", String(Math.round(p))]);
   }
   if (pairs.length === 0) {
@@ -1700,12 +1705,21 @@ async function applySoc(): Promise<void> {
           用户真正想知道的是"我几度能看到降速完成"。
         -->
         <MiuixText
+          v-if="showTightenPower"
           type="footnote2"
           color="var(--m-color-on-surface-secondary)"
           class="hint"
         >
           实际过程：{{ f0(tighten) }}℃ 开始降速 →
           <b>{{ f1(rampEndTemp) }}℃</b> 降到 {{ powerLabel }}
+        </MiuixText>
+        <MiuixText
+          v-else
+          type="footnote2"
+          color="var(--m-color-on-surface-secondary)"
+          class="hint"
+        >
+          当前控制律为温度曲线，曲线点决定目标功率；「降到多少」设置不参与控制。
         </MiuixText>
       </div>
 
@@ -1722,7 +1736,7 @@ async function applySoc(): Promise<void> {
         ⚠️ 决策层仍只能写电流 —— 换算 `I = P / U` 在后端做
         （`decision::tighten_curr_ua`，用**实测电池电压**）。
       -->
-      <div class="field">
+      <div v-if="showTightenPower" class="field">
         <div class="field__head">
           <div class="field__text">
             <MiuixText type="body1">降到多少</MiuixText>

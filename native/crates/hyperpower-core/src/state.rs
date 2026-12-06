@@ -62,8 +62,9 @@ pub struct State {
     pub curr_ua: i32,
     /// 收紧期峰值温度（℃）；仅在收紧期内有值
     pub peak_c: Option<f32>,
-    /// 超限已持续的拍数
-    pub over_temp_ticks: u32,
+    /// 超限已持续的秒数（由调用方按单调时钟累计）
+    #[serde(default)]
+    pub over_temp_s: u32,
     /// 连续读取失败次数
     ///
     /// ⚠️ **内核不消费此字段**（2026-11-01 审计 L-01）。
@@ -101,7 +102,7 @@ impl Default for State {
             gear: 0,
             curr_ua: 0,
             peak_c: None,
-            over_temp_ticks: 0,
+            over_temp_s: 0,
             read_failures: 0,
             write_failures: 0,
             tightening: false,

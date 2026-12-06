@@ -100,7 +100,7 @@ fn delay_defers_action() {
         ..Config::default()
     };
     let st = State {
-        over_temp_ticks: 0,
+        over_temp_s: 0,
         ..State::default()
     };
     let d = decide(&sample(44.0, ChargingStatus::Charging), &cfg, &st).unwrap();
@@ -115,7 +115,7 @@ fn delay_elapsed_triggers_tighten() {
         ..Config::default()
     };
     let st = State {
-        over_temp_ticks: 5,
+        over_temp_s: 5,
         ..State::default()
     };
     let d = decide(&sample(44.0, ChargingStatus::Charging), &cfg, &st).unwrap();
@@ -125,11 +125,36 @@ fn delay_elapsed_triggers_tighten() {
 }
 
 #[test]
+fn 闭环关闭时保留前馈功率上限但不按反馈校正() {
+    let sample = Sample {
+        temp_c: 37.0,
+        virt_c: None,
+        current_ua: 10_000_000,
+        voltage_uv: 4_000_000,
+        soc: 50,
+        status: ChargingStatus::Charging,
+    };
+    let state = State {
+        power_cap_ua: Some(10_000_000),
+        ..State::default()
+    };
+    let cfg = Config {
+        target_power_w: 20,
+        closed_loop: false,
+        ..Config::default()
+    };
+    let decision = decide(&sample, &cfg, &state).unwrap();
+    assert_eq!(decision.reason, Reason::PowerLimit);
+    assert_eq!(decision.curr_ua, 5_000_000, "20W / 4V 前馈上限应为5A");
+    assert_eq!(decision.power_cap_ua, Some(5_000_000));
+}
+
+#[test]
 fn hard_limit_has_top_priority() {
     let cfg = Config::default();
     // 即使延迟未满、即使配置了拖延，硬上限也必须立即动作
     let st = State {
-        over_temp_ticks: 0,
+        over_temp_s: 0,
         ..State::default()
     };
     let d = decide(&sample(ABS_MAX_TEMP_C, ChargingStatus::Charging), &cfg, &st).unwrap();
@@ -143,7 +168,7 @@ fn hysteresis_holds_until_relax() {
     let cfg = Config::default(); // tighten=43, relax=42
     let st = State {
         tightening: true,
-        over_temp_ticks: 100,
+        over_temp_s: 100,
         ..State::default()
     };
 

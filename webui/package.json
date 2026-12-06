@@ -6,8 +6,9 @@
   "description": "澎湃充控 HyperPower 的 WebUI（KernelSU / APatch 模块内运行）",
   "scripts": {
     "dev": "vite",
-    "build": "vue-tsc --noEmit && node check-style-dup.mjs && node check-component-import.mjs && node check-html-comment.mjs && vite build",
+    "build": "npm run test:unit && vue-tsc --noEmit && node check-style-dup.mjs && node check-component-import.mjs && node check-html-comment.mjs && vite build",
     "preview": "vite preview",
+    "test:unit": "node --experimental-strip-types --test test/guards.test.mjs",
     "typecheck": "vue-tsc --noEmit",
     "check:styles": "node check-style-dup.mjs",
     "check:components": "node check-component-import.mjs",
@@ -21,6 +22,8 @@
   },
   "devDependencies": {
     "@vitejs/plugin-vue": "^6.0.10",
+    "@vue/compiler-dom": "^3.5.43",
+    "postcss": "^8.5.29",
     "typescript": "~5.9.3",
     "vite": "^5.4.10",
     "vue-tsc": "^3.3.13"

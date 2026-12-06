@@ -438,6 +438,33 @@ fn write_if_different(node: &Node, value: i64) -> Result<()> {
     node.write_i64(value)
 }
 
+/// 写控制前记录节点实值；失败回滚时再决定是否安全地恢复。
+fn rollback_snapshot(node: &Node) -> std::result::Result<i64, String> {
+    node.read_i64().map_err(|e| format!("{e:#}"))
+}
+
+/// 从写前快照恢复节点。电流节点的 `0`/负值表示未知或解除限制，必须跳过。
+fn rollback_node(
+    node: &Node,
+    previous: &std::result::Result<i64, String>,
+    label: &str,
+    zero_is_valid: bool,
+) {
+    match previous {
+        Ok(value) if !zero_is_valid && *value <= 0 => {
+            log::warn!("[sysfs] 跳过{label}回滚：写入前读值为 {value}，写回会解除限流");
+        }
+        Ok(value) => {
+            if let Err(e) = write_if_different(node, *value) {
+                log::warn!("[sysfs] {label}回滚失败：{e:#}");
+            }
+        }
+        Err(e) => {
+            log::warn!("[sysfs] 跳过{label}回滚：写入前读取实际值失败：{e}");
+        }
+    }
+}
+
 /// 放开**一路电流**节点：只放宽、权限失败降级为 warning
 ///
 /// 语义见 [`Nodes::release_control`] 的文档：节点写不进去 ⇒ 我们此前也
@@ -1141,7 +1168,9 @@ impl Nodes {
 
     /// 双写档位与电流（本机必需，见节点契约表规则 1）
     ///
-    /// 失败时回滚到 `prev`。
+    /// 写入前读取每个节点的实际值，失败时按逆序回滚。电流节点的旧值若
+    /// 读失败或非正（尤其 `wired_chg_curr=0` 表示解除限制），跳过该节点回滚，
+    /// 绝不把缓存/猜测值或 `0` 写回电流节点。
     ///
     /// # ⚠️ 电流节点不可写时**仍然返回 `Err`**（与释放路径不同）
     ///
@@ -1172,7 +1201,7 @@ impl Nodes {
     ///
     /// 所以契约里"系统会在 5~21 秒内覆盖 ctrl，需周期写回"依然满足 ——
     /// 只要被覆盖，下一次就会被发现并写回。
-    pub fn apply_dual(&self, gear: u8, curr_ua: i32, prev: (u8, i32)) -> Result<()> {
+    pub fn apply_dual(&self, gear: u8, curr_ua: i32) -> Result<()> {
         let ctrl = self
             .ctrl
             .as_ref()
@@ -1182,16 +1211,29 @@ impl Nodes {
             .as_ref()
             .context("电流节点不可用（本机型不支持控速）")?;
 
-        write_if_different(ctrl, i64::from(gear))?;
+        // 必须在首次写入前捕获实际旧值；Engine 的状态只是上一拍的缓存，
+        // 不能作为回滚依据（可能是 0、过期值，或与节点已被系统改写的值不同）。
+        let old_ctrl = rollback_snapshot(ctrl);
+        let old_curr = rollback_snapshot(curr);
+        let old_curr2 = self.curr2.as_ref().map(rollback_snapshot);
+
+        if let Err(e) = write_if_different(ctrl, i64::from(gear)) {
+            rollback_node(ctrl, &old_ctrl, "档位", true);
+            return Err(e.context("写入档位失败"));
+        }
         if let Err(e) = write_if_different(curr, i64::from(curr_ua)) {
-            ctrl.write_i64(i64::from(prev.0)).ok(); // 回滚，避免只写一半
-            return Err(e);
+            rollback_node(curr, &old_curr, "电流", false);
+            rollback_node(ctrl, &old_ctrl, "档位", true);
+            return Err(e.context("写入电流失败"));
         }
         if let Some(c2) = &self.curr2 {
             if let Err(e) = write_if_different(c2, i64::from(curr_ua)) {
-                curr.write_i64(i64::from(prev.1)).ok();
-                ctrl.write_i64(i64::from(prev.0)).ok();
-                return Err(e);
+                if let Some(old) = &old_curr2 {
+                    rollback_node(c2, old, "第二路电流", false);
+                }
+                rollback_node(curr, &old_curr, "电流", false);
+                rollback_node(ctrl, &old_ctrl, "档位", true);
+                return Err(e.context("写入第二路电流失败"));
             }
         }
         Ok(())
@@ -2092,6 +2134,103 @@ impl PowerSource {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static TEST_SYSFS_ID: AtomicU64 = AtomicU64::new(0);
+
+    struct TestSysfsRoot(PathBuf);
+
+    impl TestSysfsRoot {
+        fn new() -> Result<Self> {
+            let id = TEST_SYSFS_ID.fetch_add(1, Ordering::Relaxed);
+            let path =
+                std::env::temp_dir().join(format!("hyperpower-sysfs-{}-{id}", std::process::id()));
+            std::fs::create_dir_all(&path)?;
+            Ok(Self(path))
+        }
+
+        fn node(&self, name: &str, value: &str) -> Result<Node> {
+            let path = self.0.join(name);
+            std::fs::write(&path, value)?;
+            Ok(Node { path })
+        }
+
+        fn blocked_node(&self, name: &str) -> Result<Node> {
+            let path = self.0.join(name);
+            std::fs::create_dir(&path)?;
+            Ok(Node { path })
+        }
+    }
+
+    impl Drop for TestSysfsRoot {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn 电流写入失败时回滚档位() -> Result<()> {
+        let root = TestSysfsRoot::new()?;
+        let nodes = Nodes {
+            ctrl: Some(root.node("ctrl", "9")?),
+            curr: Some(root.blocked_node("curr")?),
+            ..Nodes::default()
+        };
+
+        assert!(nodes.apply_dual(2, 1_000_000).is_err());
+        assert_eq!(
+            nodes.ctrl.as_ref().map(Node::read_i64).transpose()?,
+            Some(9),
+            "第二步电流写入失败时必须恢复第一步的档位"
+        );
+        assert!(root.0.join("curr").is_dir(), "假电流节点保持只读目录");
+        Ok(())
+    }
+
+    #[test]
+    fn curr2写入失败时按实际旧值逆序回滚() -> Result<()> {
+        let root = TestSysfsRoot::new()?;
+        let nodes = Nodes {
+            ctrl: Some(root.node("ctrl", "9")?),
+            curr: Some(root.node("curr", "800000")?),
+            curr2: Some(root.blocked_node("curr2")?),
+            ..Nodes::default()
+        };
+
+        assert!(nodes.apply_dual(2, 1_000_000).is_err());
+        assert_eq!(
+            nodes.ctrl.as_ref().map(Node::read_i64).transpose()?,
+            Some(9)
+        );
+        assert_eq!(
+            nodes.curr.as_ref().map(Node::read_i64).transpose()?,
+            Some(800_000)
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn 回滚不会把零写回电流节点() -> Result<()> {
+        let root = TestSysfsRoot::new()?;
+        let nodes = Nodes {
+            ctrl: Some(root.node("ctrl", "9")?),
+            curr: Some(root.node("curr", "0")?),
+            curr2: Some(root.blocked_node("curr2")?),
+            ..Nodes::default()
+        };
+
+        assert!(nodes.apply_dual(2, 1_000_000).is_err());
+        assert_eq!(
+            nodes.ctrl.as_ref().map(Node::read_i64).transpose()?,
+            Some(9)
+        );
+        assert_eq!(
+            nodes.curr.as_ref().map(Node::read_i64).transpose()?,
+            Some(1_000_000),
+            "0 表示解除限制，回滚必须跳过而不能写回 0"
+        );
+        Ok(())
+    }
 
     /// 造一个 3 档 × 10 字段的表（模拟"档位数因机型而异"）
     fn fake_table() -> GearTable {

@@ -212,23 +212,35 @@ fn render(raw: &str, plain: bool, pretty: bool) -> Result<()> {
         std::process::exit(exit_code_for(code));
     }
 
+    let output = success_output(&value, plain, pretty)?;
     if plain {
-        if let Some(data) = value.get("data") {
-            print_flat(data, "");
-        }
-        return Ok(());
-    }
-
-    if pretty {
-        println!("{}", serde_json::to_string_pretty(&value)?);
+        print!("{output}");
     } else {
-        println!("{}", serde_json::to_string(&value)?);
+        println!("{output}");
     }
     Ok(())
 }
 
+/// 构造成功响应文本；`--plain` 是多行 `key=value` 文本例外，其他模式为 JSON。
+fn success_output(value: &serde_json::Value, plain: bool, pretty: bool) -> Result<String> {
+    if plain {
+        let mut output = String::new();
+        if let Some(data) = value.get("data") {
+            flatten_into(data, "", &mut output);
+        }
+        return Ok(output);
+    }
+    if pretty {
+        Ok(serde_json::to_string_pretty(value)?)
+    } else {
+        Ok(serde_json::to_string(value)?)
+    }
+}
+
 /// 扁平化为 `key=value` 行（点号键）
-fn print_flat(value: &serde_json::Value, prefix: &str) {
+fn flatten_into(value: &serde_json::Value, prefix: &str, output: &mut String) {
+    use std::fmt::Write as _;
+
     match value {
         serde_json::Value::Object(map) => {
             for (k, v) in map {
@@ -237,25 +249,25 @@ fn print_flat(value: &serde_json::Value, prefix: &str) {
                 } else {
                     format!("{prefix}.{k}")
                 };
-                print_flat(v, &key);
+                flatten_into(v, &key, output);
             }
         }
-        serde_json::Value::String(s) => println!("{prefix}={s}"),
-        serde_json::Value::Number(n) => println!("{prefix}={n}"),
-        serde_json::Value::Bool(b) => println!("{prefix}={b}"),
+        serde_json::Value::String(s) => {
+            let _ = writeln!(output, "{prefix}={s}");
+        }
+        serde_json::Value::Number(n) => {
+            let _ = writeln!(output, "{prefix}={n}");
+        }
+        serde_json::Value::Bool(b) => {
+            let _ = writeln!(output, "{prefix}={b}");
+        }
         // Null 不参与扁平化（无值可写）
         serde_json::Value::Null => {}
-        // 🔴 数组必须输出，不能静默丢弃（2026-11-01 审计 M-13）
-        //
-        // 旧实现把数组整个跳过 ⇒ `ctl get --plain` 在含数组的分区
-        // （`curve`、`gear_table`、`modes`）上会**少掉整块数据且无任何提示**，
-        // 脚本解析时看不到任何"这里缺了东西"的信号。
-        //
-        // 现在按 `key[i]` 展开；元素是对象的继续递归（`key[0].t_max=47`）。
+        // 数组按 `key[i]` 展开，元素对象继续递归（`key[0].t_max=47`）。
         serde_json::Value::Array(items) => {
             for (i, v) in items.iter().enumerate() {
                 let key = format!("{prefix}[{i}]");
-                print_flat(v, &key);
+                flatten_into(v, &key, output);
             }
         }
     }
@@ -278,4 +290,43 @@ fn exit_code_for(code: &str) -> i32 {
         .find(|c| c.as_str() == code)
         .map(|c| c.exit_code())
         .unwrap_or_else(|| hyperpower_ipc::ErrorCode::Internal.exit_code())
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
+    use super::*;
+
+    #[test]
+    fn plain是多行文本例外而pretty仍为json() {
+        let value = serde_json::json!({
+            "ok": true,
+            "data": {
+                "count": 2,
+                "curve": [{"curr": 700000, "t_max": 40.0}],
+                "empty": null
+            }
+        });
+
+        let plain = success_output(&value, true, false).expect("plain render");
+        assert_eq!(
+            plain,
+            "count=2\ncurve[0].curr=700000\ncurve[0].t_max=40.0\n"
+        );
+        assert!(serde_json::from_str::<serde_json::Value>(&plain).is_err());
+
+        let pretty = success_output(&value, false, true).expect("pretty render");
+        assert_eq!(
+            pretty,
+            serde_json::to_string_pretty(&value).expect("pretty JSON")
+        );
+        assert!(serde_json::from_str::<serde_json::Value>(&pretty).is_ok());
+
+        let compact = success_output(&value, false, false).expect("compact render");
+        assert_eq!(
+            compact,
+            serde_json::to_string(&value).expect("compact JSON")
+        );
+    }
 }

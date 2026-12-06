@@ -1,50 +1,12 @@
-/**
- * 检查 `.vue` 模板里用到的**自定义组件是否都导入了**
- *
- * # 这一起事故（2026-10-17 真机发现）
- *
- * 日志页新加的「调试模式」开关写成了 `<MiuixSwitch>`，但 import 列表里
- * **没有它** —— 于是构建产物里渲染成一个**未识别的自定义元素**：
- *
- * ```html
- * <miuixswitch model-value="false" disabled="false"></miuixswitch>
- * ```
- *
- * 界面上就是"这个开关根本不存在"，而且**什么都没坏**：
- *
- * | 检查手段 | 能不能发现 |
- * |---|---|
- * | `vue-tsc` | ❌ 类名/标签不是类型信息 |
- * | `vite build` | ❌ 构建完全成功 |
- * | 单元测试 | ❌ 测的是后端 |
- * | **在浏览器里跑一遍** | ✅ 唯一能发现的办法 |
- *
- * 同类问题这不是第一次：控制页的 `.row` 类被日志页复用却没有样式
- * （见 `theme.css` 里 `.row` 的注释）。两个的共同点是
- * **「引用了不存在的东西，而所有静态检查都看不见」**。
- *
- * ⇒ 用这个脚本把"组件必须导入"变成一条**构建期**就能拦住的规则。
- *
- * # 检查范围
- *
- * 只认**大驼峰开头**的标签（`<MiuixSwitch>`、`<InfoRow>`）——
- * 项目里全部这么写。kebab-case（`<miuix-switch>`）不做映射推断，
- * 以免把浏览器原生的自定义元素误报。
- *
- * # 用法
- *
- * ```bash
- * node check-component-import.mjs
- * ```
- *
- * 已接进 `npm run build`。
- */
+/** 检查 Vue SFC 模板中使用的大驼峰组件是否有本地绑定。 */
 
-import { readFileSync } from "node:fs";
-import { globSync } from "node:fs";
-import { resolve } from "node:path";
+import { readFileSync, readdirSync } from "node:fs";
+import { dirname, join, relative } from "node:path";
+import { fileURLToPath, pathToFileURL } from "node:url";
+import { NodeTypes, parse as parseTemplate } from "@vue/compiler-dom";
+import { parse as parseSfc } from "vue/compiler-sfc";
 
-/** Vue 内置组件（无需导入） */
+const HERE = dirname(fileURLToPath(import.meta.url));
 const BUILTIN = new Set([
   "Transition",
   "TransitionGroup",
@@ -56,110 +18,113 @@ const BUILTIN = new Set([
   "template",
 ]);
 
-/** 递归收集 src 下的全部 .vue 文件 */
-function vueFiles() {
-  return globSync("src/**/*.vue", { cwd: process.cwd() }).map((p) =>
-    resolve(process.cwd(), p),
-  );
-}
-
-/** 取出 `<template>…</template>` 的内容（顶层那一对） */
-function templateOf(text) {
-  const start = text.indexOf("<template>");
-  if (start < 0) {
-    return "";
+export function findVueFiles(directory) {
+  const out = [];
+  for (const entry of readdirSync(directory, { withFileTypes: true })) {
+    const path = join(directory, entry.name);
+    if (entry.isDirectory()) out.push(...findVueFiles(path));
+    else if (entry.isFile() && entry.name.endsWith(".vue")) out.push(path);
   }
-  // 从后往前找最后的 `</template>` —— 嵌套的 slot template 也在其中
-  const end = text.lastIndexOf("</template>");
-  return end > start ? text.slice(start, end) : "";
+  return out.sort();
 }
 
-/** 去掉 HTML 注释（注释里的示例标签不算使用） */
-function stripComments(html) {
-  return html.replace(/<!--[\s\S]*?-->/g, "");
+/** Parse complete SFC blocks, including `<template lang="html">` or other attrs. */
+export function parseSfcBlocks(source, filename = "<component.vue>") {
+  const result = parseSfc(source, { filename });
+  return {
+    descriptor: result.descriptor,
+    errors: result.errors.map((error) =>
+      error instanceof Error ? error.message : String(error),
+    ),
+  };
 }
 
-/**
- * 模板里出现的**大驼峰标签名**（去重）
- *
- * `\b` 保证不会把 `<MyComp>` 里的 `Comp` 也单独匹配出来。
- */
-function usedComponents(tpl) {
-  const out = new Set();
-  for (const m of stripComments(tpl).matchAll(/<([A-Z][A-Za-z0-9]*)[\s/>]/g)) {
-    if (!BUILTIN.has(m[1])) {
-      out.add(m[1]);
+function collectPascalCaseTags(nodes, out) {
+  for (const node of nodes) {
+    if (node.type === NodeTypes.ELEMENT) {
+      if (/^[A-Z]/.test(node.tag) && !BUILTIN.has(node.tag)) out.add(node.tag);
+      collectPascalCaseTags(node.children ?? [], out);
+    } else if (node.type === NodeTypes.IF) {
+      for (const branch of node.branches) {
+        collectPascalCaseTags(branch.children ?? [], out);
+      }
+    } else if (node.type === NodeTypes.FOR) {
+      collectPascalCaseTags(node.children ?? [], out);
     }
   }
+}
+
+/** Component tags in the parsed Vue template; comments and text are ignored. */
+export function usedComponents(template) {
+  const ast = parseTemplate(template, { comments: true });
+  const out = new Set();
+  collectPascalCaseTags(ast.children, out);
   return out;
 }
 
-/**
- * 该文件是否"拿得到"这个名字
- *
- * 三种合法来源：
- *
- * | 来源 | 例子 |
- * |---|---|
- * | 具名 import | `import { MiuixSwitch } from "miuix-vue";` |
- * | 默认 / 改名 import | `import InfoRow from "./InfoRow.vue";` |
- * | 本地定义 | `defineComponent` 或 `const X = …`（少见，但合法） |
- */
-function hasBinding(text, name) {
-  const script = text.slice(text.indexOf("<script"));
-  // 具名 import：`… { A, B, C } … from`
-  const named = script.match(/import\s*\{([\s\S]*?)\}\s*from/g) ?? [];
-  for (const block of named) {
-    const inner = block.slice(block.indexOf("{") + 1, block.lastIndexOf("}"));
-    for (const part of inner.split(",")) {
-      // 处理 `A as B` —— 绑定的名字是 B
-      const alias = part.split(/\s+as\s+/);
-      const bound = (alias[1] ?? alias[0]).trim();
-      if (bound === name) {
-        return true;
-      }
+export function hasBinding(script, name) {
+  const escapedName = name.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  const namedImports = script.matchAll(
+    /import\s*(?:type\s*)?\{([^}]*)\}\s*from\s*["'][^"']+["']/g,
+  );
+  for (const match of namedImports) {
+    for (const part of match[1].split(",")) {
+      const alias = part.trim().split(/\s+as\s+/);
+      if ((alias[1] ?? alias[0]).trim() === name) return true;
     }
   }
-  // 默认 import：`import X from` / `import X, { … }`
-  if (new RegExp(`import\\s+${name}\\s*(,|\\s+from)`).test(script)) {
-    return true;
-  }
-  // 本地定义
   if (
-    new RegExp(`(const|let|function)\\s+${name}\\b`).test(script) ||
-    new RegExp(`\\b${name}\\s*=`).test(script)
+    new RegExp(`\\bimport\\s+${escapedName}\\s*(?:,|\\s+from\\b)`).test(script)
   ) {
     return true;
   }
-  return false;
-}
-
-const problems = [];
-for (const file of vueFiles()) {
-  const text = readFileSync(file, "utf8");
-  const tpl = templateOf(text);
-  if (!tpl) {
-    continue;
-  }
-  for (const name of usedComponents(tpl)) {
-    if (!hasBinding(text, name)) {
-      problems.push({ file, name });
-    }
-  }
-}
-
-if (problems.length > 0) {
-  console.error("✗ 模板里用了未导入的组件（会渲染成未识别的自定义元素）：\n");
-  for (const p of problems) {
-    const rel = p.file.replace(`${process.cwd()}\\`, "").replaceAll("\\", "/");
-    console.error(`  ${rel}`);
-    console.error(`    <${p.name}> —— 没有 import，也没有本地定义`);
-  }
-  console.error(
-    "\n这类问题 vue-tsc 与 vite build 都**发现不了**，" +
-      "只会在真机上表现为“这个控件不见了”。",
+  return (
+    new RegExp(`\\b(?:const|let|function|class)\\s+${escapedName}\\b`).test(
+      script,
+    ) || new RegExp(`\\b${escapedName}\\s*=`).test(script)
   );
-  process.exit(1);
 }
 
-console.log("✓ 组件导入检查通过");
+export function analyzeComponentImports(source, filename = "<component.vue>") {
+  const { descriptor, errors } = parseSfcBlocks(source, filename);
+  if (errors.length) return { errors, missing: [] };
+  const template = descriptor.template?.content ?? "";
+  const script = [descriptor.script?.content, descriptor.scriptSetup?.content]
+    .filter(Boolean)
+    .join("\n");
+  const missing = [...usedComponents(template)].filter(
+    (name) => !hasBinding(script, name),
+  );
+  return { errors: [], missing };
+}
+
+export function runComponentCheck(rootDir = HERE, log = console.log) {
+  const problems = [];
+  for (const file of findVueFiles(join(rootDir, "src"))) {
+    const source = readFileSync(file, "utf8");
+    const result = analyzeComponentImports(source, file);
+    for (const error of result.errors) problems.push({ file, error });
+    for (const name of result.missing) problems.push({ file, name });
+  }
+
+  if (problems.length) {
+    log("✗ Vue 组件检查未通过：\n");
+    for (const problem of problems) {
+      log(`  ${relative(rootDir, problem.file).replaceAll("\\", "/")}`);
+      if (problem.error) log(`    SFC 解析错误：${problem.error}`);
+      else log(`    <${problem.name}> —— 没有 import，也没有本地定义`);
+    }
+    log("\n未导入组件会渲染成未识别的自定义元素。");
+  } else {
+    log("✓ 组件导入检查通过");
+  }
+  return { problems };
+}
+
+const isMain =
+  process.argv[1] !== undefined &&
+  pathToFileURL(process.argv[1]).href === import.meta.url;
+if (isMain) {
+  const { problems } = runComponentCheck();
+  if (problems.length) process.exitCode = 1;
+}

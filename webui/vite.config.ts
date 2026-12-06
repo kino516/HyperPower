@@ -1,6 +1,8 @@
 import { defineConfig, type Plugin } from "vite";
 import vue from "@vitejs/plugin-vue";
 
+import { stripCrossoriginAttributes } from "./src/crossorigin";
+
 /**
  * 去掉 `crossorigin` 属性
  *
@@ -31,7 +33,7 @@ function stripCrossorigin(): Plugin {
     transformIndexHtml: {
       order: "post",
       handler(html: string) {
-        return html.replace(/\s+crossorigin(?=[\s>])/g, "");
+        return stripCrossoriginAttributes(html);
       },
     },
   };

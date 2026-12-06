@@ -728,7 +728,7 @@ fn temperature_wins_when_stricter() {
 
     let mut st = State::default();
     // 越过延迟门禁（默认 delay_s = 5，需连续超温计拍够）
-    st.over_temp_ticks = cfg.delay_s;
+    st.over_temp_s = cfg.delay_s;
     // 温度在收紧区（默认 tighten_temp = 43℃），44℃ 是过渡区中点
     let d = decide_with(&sample(44.0), &cfg, &st, &caps).unwrap();
 
@@ -881,7 +881,7 @@ fn decision_works_with_real_profile() {
 
     // 超温持续（模拟已过延迟）：收紧
     let mut st2 = State::default();
-    st2.over_temp_ticks = 10;
+    st2.over_temp_s = 10;
     let d2 = decide_with(&sample(44.0), &cfg, &st2, &caps).unwrap();
     assert!(d2.curr_ua < caps.current.max_ua, "收紧后电流应低于上限");
 }
@@ -1014,4 +1014,82 @@ fn 功率上限低于降到多少时斜坡不会反向上扬() {
             d.curr_ua
         );
     }
+}
+
+#[test]
+fn 非法边界返回错误且未检测仍保持零控制() {
+    let cfg = Config::default();
+    let state = State::default();
+    let sample = sample(37.0);
+
+    let bad_current = Bounds {
+        curr_max: -1_000,
+        curr_floor: 700_000,
+        ..Bounds::default()
+    };
+    assert!(matches!(
+        hyperpower_core::decision::evaluate_with(&sample, &cfg, &state, &bad_current),
+        Err(CoreError::OutOfBounds(_))
+    ));
+
+    let sub_floor = Bounds {
+        curr_max: 500_000,
+        curr_floor: 500_000,
+        ..Bounds::default()
+    };
+    assert!(matches!(
+        hyperpower_core::decision::evaluate_with(&sample, &cfg, &state, &sub_floor),
+        Err(CoreError::OutOfBounds(_))
+    ));
+
+    let bad_floor = Bounds {
+        curr_floor: 500_000,
+        ..Bounds::default()
+    };
+    assert!(matches!(
+        hyperpower_core::decision::evaluate_with(&sample, &cfg, &state, &bad_floor),
+        Err(CoreError::OutOfBounds(_))
+    ));
+
+    let bad_gear = Bounds {
+        gear_open: 8,
+        gear_safe: 7,
+        ..Bounds::default()
+    };
+    assert!(matches!(
+        hyperpower_core::decision::evaluate_with(&sample, &cfg, &state, &bad_gear),
+        Err(CoreError::OutOfBounds(_))
+    ));
+
+    let not_detected = Bounds {
+        detected: false,
+        curr_max: -1_000,
+        ..Bounds::default()
+    };
+    let decision = hyperpower_core::decision::evaluate_with(&sample, &cfg, &state, &not_detected)
+        .expect("未检测门禁先于边界使用");
+    assert!(!decision.should_write);
+    assert_eq!(decision.reason, hyperpower_core::Reason::NotDetected);
+}
+
+#[test]
+fn 温度曲线必须严格递增且分段数有限() {
+    let point = |t_max| hyperpower_core::CurvePoint {
+        t_max,
+        curr: 700_000,
+    };
+    let mut cfg = Config::default();
+    cfg.curve = vec![point(40.0)];
+    assert!(cfg.validate().is_ok(), "单点曲线有效");
+
+    cfg.curve = vec![point(40.0), point(40.0)];
+    assert!(matches!(cfg.validate(), Err(CoreError::InvalidConfig(_))));
+
+    cfg.curve = vec![point(42.0), point(41.0)];
+    assert!(matches!(cfg.validate(), Err(CoreError::InvalidConfig(_))));
+
+    cfg.curve = (1..=hyperpower_core::config::MAX_CURVE_POINTS + 1)
+        .map(|t_max| point(t_max as f32))
+        .collect();
+    assert!(matches!(cfg.validate(), Err(CoreError::InvalidConfig(_))));
 }

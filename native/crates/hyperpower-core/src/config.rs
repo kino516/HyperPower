@@ -70,6 +70,9 @@ pub const CURR_MAX_UA: i32 = 30_000_000;
 /// 这里只是**区间校验**的兜底 —— 防止明显越界的值进入决策层。
 pub const POWER_MAX_W: u16 = 300;
 
+/// 单条温度曲线允许的最大分段数，限制配置体积及校验/决策开销。
+pub const MAX_CURVE_POINTS: usize = 32;
+
 /// 控制策略模式
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
@@ -115,8 +118,8 @@ pub enum SensorSource {
 ///
 /// | 用户设 | `Curve` 律实际降到 | `Ramp` 律实际降到 |
 /// |---|---|---|
-/// | 10 W | **2.8 W**（曲线末段值） | 10 W ✓ |
-/// | 0（期望停止充电） | **2.8 W** | 0 W ✓ |
+/// | 10 W | **本机通用曲线末段约 3 W** | 10 W ✓ |
+/// | 0（降到本机最低可生效电流） | **约 3 W** | **约 3 W**（不写节点0） |
 ///
 /// 连带使四种模式的 `tighten_power_w` 差异（保守 3W / 极速 28W）全部失效 ——
 /// 「极速」模式"降得少"这个设计根本没体现出来。
@@ -238,8 +241,7 @@ pub struct Config {
     /// | `thermal.tighten_power_w`（本键） | **降到本机最小可生效电流**（本机 ≈ 0.7 A ≈ 3 W） |
     /// | `control.target_power_w` | **不限制**（等于关闭这个功能） |
     ///
-    /// 这么定是因为用户把滑块拖到最左端时期望的是"别充了"，
-    /// 而不是"随便充"（那用最右端的"不减速"表达）。
+    /// 最左端表示降到驱动可生效的最低电流；与 `control.target_power_w=0` 的不限功率语义相反。
     ///
     /// # 🔴 为什么不是"写 0 电流"（2026-11-21 真机实测推翻旧实现）
     ///
@@ -388,10 +390,18 @@ impl Config {
         if self.curve.is_empty() {
             return bad("温度曲线为空");
         }
+        if self.curve.len() > MAX_CURVE_POINTS {
+            return bad("温度曲线分段数超过上限");
+        }
+        let mut previous_t_max: Option<f32> = None;
         for p in &self.curve {
             if !p.t_max.is_finite() || p.t_max <= 0.0 || p.t_max > ABS_MAX_TEMP_C + 1.0 {
                 return bad("温度曲线分段点非法");
             }
+            if previous_t_max.is_some_and(|previous| p.t_max <= previous) {
+                return bad("温度曲线分段温度必须严格递增");
+            }
+            previous_t_max = Some(p.t_max);
             if !(0..=CURR_MAX_UA).contains(&p.curr) {
                 return bad("温度曲线电流超出合法范围");
             }

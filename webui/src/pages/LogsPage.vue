@@ -309,8 +309,8 @@ async function openClearConfirm(): Promise<void> {
   confirmClear.value = true;
   try {
     const r = await api.recordsScope();
-    clearScope.value = Array.isArray(r.scope) ? (r.scope as string[]) : [];
-    clearKept.value = Array.isArray(r.kept) ? (r.kept as string[]) : [];
+    clearScope.value = r.scope;
+    clearKept.value = r.kept;
   } catch {
     // 查不到就不显示清单 —— 宁可少说，也不说一份可能不对的
     clearScope.value = [];

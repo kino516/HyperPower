@@ -64,6 +64,7 @@ slog() {
 slog "===== 卸载开始 ====="
 
 _restore_failed=0
+_process_survivors=0
 
 # ============================================================
 #  1. 停止进程
@@ -113,19 +114,25 @@ done
 
 sleep 1
 
-# 1.4 再确认一次：仍有进程就停止卸载流程，避免它在还原后把节点写回去
+# 1.4 再确认一次：仍有进程就标记异常，但继续尽力恢复节点。
+#     残留进程可能再次写节点，因此保留 PID/socket 和数据目录，并最终返回失败码。
 _still=""
 for _bin in "$MODDIR/bin/hyperpower" "$MODDIR/bin/thermo"; do
   _still="$_still $(pgrep -f "$_bin worker" 2>/dev/null)"
   _still="$_still $(pgrep -f "$_bin supervisor" 2>/dev/null)"
 done
 if [ -n "$(echo $_still | tr -d ' ')" ]; then
+  _process_survivors=1
+  _restore_failed=1
   slog "⚠️ 仍有 HyperPower 进程未退出（PID:$(echo $_still)）"
-  slog "   → 已跳过节点还原和数据目录删除；请重启手机后再卸载，避免节点被残留进程写回"
-  exit 1
+  slog "   → 继续尝试恢复节点；保留 PID/socket 与数据目录，建议重启手机后复查"
+else
+  slog "已停止 supervisor / worker（并确认无存活进程）"
+  if ! rm -f "$DATADIR/worker.pid" "$DATADIR/supervisor.pid" 2>/dev/null; then
+    _restore_failed=1
+    slog "⚠️ 清理 PID 文件失败"
+  fi
 fi
-slog "已停止 supervisor / worker（并确认无存活进程）"
-rm -f "$DATADIR/worker.pid" "$DATADIR/supervisor.pid" 2>/dev/null
 
 # ============================================================
 #  2. 路径探测（候选表 —— 与 sysfs.rs 同源，顺序即优先级）
@@ -145,6 +152,7 @@ SOC_CTRL_CANDIDATES="
 /sys/class/charger/smart_charge/smart_chg
 /sys/class/power_supply/smart_charge/smart_chg
 /sys/class/power_supply/battery/charge_control_end_threshold
+/sys/class/power_supply/usb/device/sc_tuisoc
 "
 
 # 控制节点的**文件名**候选（与 sysfs.rs 的 CTRL_NAMES / CURR_NAMES 同源）
@@ -211,6 +219,7 @@ write_node() {
   [ -n "$_node" ] || return 1
 
   if [ ! -w "$_node" ]; then
+    _restore_failed=1
     slog "⚠️ 跳过（不可写）：$_label → $_node"
     return 1
   fi
@@ -232,7 +241,11 @@ verify_node() {
   _label="$3"
 
   [ -n "$_node" ] || return 0
-  [ -r "$_node" ] || return 0
+  if [ ! -r "$_node" ]; then
+    _restore_failed=1
+    slog "⚠️ 无法回读验证：$_label → $_node"
+    return 1
+  fi
 
   _got=$(tr -d ' \t\r\n' < "$_node" 2>/dev/null)
 
@@ -333,6 +346,13 @@ if [ -n "$SOC_CTRL" ]; then
         write_node "$EN_NODE_PRE" "0" "charge_control_en（还原为未启用）"
       fi
       ;;
+    */sc_tuisoc)
+      # MTK 厂商节点：纯百分比，且没有 charge_control_en 使能位。
+      # 只写 100，不得进入 Xiaomi smart_chg 的控制字分支。
+      write_node "$SOC_CTRL" "100" "充电上限（sc_tuisoc 百分比）"
+      sleep 1
+      verify_node "$SOC_CTRL" "100" "sc_tuisoc 生效值"
+      ;;
     *)
       # ── 小米控制字 ──
       if write_node "$SOC_CTRL" "0x640011" "充电上限 smart_chg"; then
@@ -348,8 +368,8 @@ fi
 # ============================================================
 #  5.5 附加功能写入的节点（**卸载必须还原**）
 #
-#  🔴 2026-11-01 审计 O-05：此前这三个节点**完全没有恢复**，
-#     而 worker 退出路径也只做温控轴（见 H-02），⇒ 没有任何一层兜底。
+#  2026-11-01 审计 O-05 曾发现这三个节点没有恢复；现由本段提供卸载兜底，
+#  worker 退出时也会调用 release_addons 收尾（见 engine.rs 的 release_addons）。
 #
 #  | 节点 | 谁写的 | 不还原的后果 |
 #  |---|---|---|
@@ -412,8 +432,18 @@ fi
 #  6. 清理运行残留
 # ============================================================
 
-rm -f "$DATADIR/ipc/control.sock" 2>/dev/null
-rm -f "$DATADIR/worker.pid" "$DATADIR/supervisor.pid" 2>/dev/null
+if [ "$_process_survivors" = "1" ]; then
+  slog "残留进程仍存活，保留控制 socket 与 PID 文件"
+else
+  if ! rm -f "$DATADIR/ipc/control.sock" 2>/dev/null; then
+    _restore_failed=1
+    slog "⚠️ 清理控制 socket 失败"
+  fi
+  if ! rm -f "$DATADIR/worker.pid" "$DATADIR/supervisor.pid" 2>/dev/null; then
+    _restore_failed=1
+    slog "⚠️ 清理 PID 文件失败"
+  fi
+fi
 
 # ============================================================
 #  7. 彻底清除数据目录（**卸载即无残留**）
@@ -473,10 +503,12 @@ if [ "$_del_ok" = "1" ]; then
       if rm -rf "$DATADIR" 2>/dev/null && [ ! -e "$DATADIR" ]; then
         slog "已彻底删除数据目录 $DATADIR（无残留）"
       else
+        _restore_failed=1
         slog "⚠️ 数据目录删除未完成，请手动检查 $DATADIR"
       fi
       ;;
     *)
+      _restore_failed=1
       slog "⚠️ 数据目录路径异常（'$DATADIR'）—— 拒绝删除以免误伤"
       ;;
   esac
@@ -485,5 +517,9 @@ else
 fi
 
 slog "提示：如需彻底清除，可手动删除 /data/local/tmp/hyperpower_uninstall.log"
+if [ "$_restore_failed" = "1" ] || [ "$_del_ok" != "1" ]; then
+  slog "===== 卸载完成：存在节点恢复或清理失败，请检查日志并重启复核 ====="
+  exit 1
+fi
 slog "===== 卸载完成 ====="
 exit 0

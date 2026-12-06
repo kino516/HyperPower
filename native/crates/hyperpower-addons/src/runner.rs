@@ -121,6 +121,17 @@ impl AddonSlot {
         self.next_due_s = 0;
     }
 
+    /// 用户关闭已熔断的功能时恢复一次调度，让 addon 执行自身清理。
+    ///
+    /// 这不会打开功能：`recover()` 仅清除 runner 的熔断位，addon 配置仍关闭，
+    /// 因而下一拍只能走关闭/释放路径。清理仍失败时会按原规则再次熔断。
+    pub fn recover_if_disabled(&mut self) -> bool {
+        if self.addon.enabled() || !self.tripped {
+            return false;
+        }
+        self.recover()
+    }
+
     /// 探测本机支持性（**只读**）
     pub fn probe(&mut self, io: &mut dyn AddonIo) -> ProbeOutcome {
         self.addon.probe(io)
@@ -267,5 +278,160 @@ impl AddonRunner {
                 log::warn!("附加功能「{}」收尾时报错：{e}", slot.addon.spec().label);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::expect_used, clippy::unwrap_used)]
+
+    use super::*;
+    use crate::addon::{AddonSpec, ProbeOutcome};
+
+    #[derive(Debug, Default)]
+    struct TestIo {
+        writes: Vec<(String, String)>,
+    }
+
+    impl AddonIo for TestIo {
+        fn exists(&mut self, _path: &str) -> bool {
+            false
+        }
+
+        fn writable(&mut self, _path: &str) -> bool {
+            false
+        }
+
+        fn read(&mut self, _path: &str) -> Result<String, String> {
+            Err("unused test read".to_string())
+        }
+
+        fn write(&mut self, path: &str, value: &str) -> Result<(), String> {
+            self.writes.push((path.to_string(), value.to_string()));
+            Ok(())
+        }
+    }
+
+    #[derive(Debug)]
+    struct TestAddon {
+        enabled: bool,
+    }
+
+    impl Addon for TestAddon {
+        fn spec(&self) -> AddonSpec {
+            AddonSpec {
+                id: "test_addon",
+                label: "测试附加功能",
+                summary: "runner regression fixture",
+                origin: "unit test",
+                default_interval_s: 1,
+                requires: None,
+            }
+        }
+
+        fn probe(&mut self, _io: &mut dyn AddonIo) -> ProbeOutcome {
+            ProbeOutcome::Supported {
+                detail: "fixture".to_string(),
+            }
+        }
+
+        fn tick(&mut self, io: &mut dyn AddonIo, _now_s: i64) -> TickOutcome {
+            if self.enabled {
+                TickOutcome::failed(AddonError::bad_cond("fixture failure"), 1)
+            } else {
+                match io.write("fixture_cleanup", "1") {
+                    Ok(()) => TickOutcome::wrote(60),
+                    Err(error) => TickOutcome::failed(AddonError::bad_cond(error), 60),
+                }
+            }
+        }
+
+        fn release(&mut self, io: &mut dyn AddonIo) -> TickOutcome {
+            match io.write("fixture_release", "1") {
+                Ok(()) => TickOutcome::wrote(60),
+                Err(error) => TickOutcome::failed(AddonError::bad_cond(error), 60),
+            }
+        }
+
+        fn status(&self) -> AddonStatus {
+            AddonStatus {
+                id: "test_addon".to_string(),
+                label: "测试附加功能".to_string(),
+                summary: "runner regression fixture".to_string(),
+                origin: "unit test".to_string(),
+                enabled: self.enabled,
+                supported: true,
+                tripped: false,
+                interval_s: 1,
+                probe: "fixture".to_string(),
+                requires: None,
+                detail: serde_json::Value::Null,
+            }
+        }
+
+        fn enabled(&self) -> bool {
+            self.enabled
+        }
+
+        fn supported(&self) -> bool {
+            true
+        }
+
+        fn as_any_mut(&mut self) -> &mut dyn std::any::Any {
+            self
+        }
+    }
+
+    #[test]
+    fn release_all仍通知已熔断附加功能() {
+        let slot = AddonSlot::new(Box::new(TestAddon { enabled: true }));
+        let mut runner = AddonRunner::new(vec![slot]);
+        let mut io = TestIo::default();
+        runner.probe_all(&mut io);
+        for now_s in 0..TRIP_AFTER_FAILURES {
+            runner.tick_due(&mut io, i64::from(now_s));
+        }
+        assert!(runner.slot("test_addon").expect("slot exists").is_tripped());
+
+        runner.release_all(&mut io);
+        assert_eq!(
+            io.writes,
+            vec![("fixture_release".to_string(), "1".to_string())]
+        );
+    }
+
+    #[test]
+    fn 熔断后关闭功能允许执行一次清理拍() {
+        let slot = AddonSlot::new(Box::new(TestAddon { enabled: true }));
+        let mut runner = AddonRunner::new(vec![slot]);
+        let mut io = TestIo::default();
+        runner.probe_all(&mut io);
+
+        assert_eq!(runner.tick_due(&mut io, 0), vec!["test_addon"]);
+        assert_eq!(runner.tick_due(&mut io, 1), vec!["test_addon"]);
+        assert_eq!(runner.tick_due(&mut io, 2), vec!["test_addon"]);
+        assert!(runner.slot("test_addon").expect("slot exists").is_tripped());
+        assert!(!runner
+            .slot_mut("test_addon")
+            .expect("slot exists")
+            .recover_if_disabled());
+        assert!(runner.slot("test_addon").expect("slot exists").is_tripped());
+
+        let slot = runner.slot_mut("test_addon").expect("slot exists");
+        let addon = slot
+            .addon_mut()
+            .as_any_mut()
+            .downcast_mut::<TestAddon>()
+            .expect("test addon type");
+        addon.enabled = false;
+        assert!(slot.recover_if_disabled());
+
+        assert_eq!(runner.tick_due(&mut io, 0), vec!["test_addon"]);
+        let slot = runner.slot("test_addon").expect("slot exists");
+        assert!(!slot.is_tripped());
+        assert_eq!(
+            io.writes,
+            vec![("fixture_cleanup".to_string(), "1".to_string())]
+        );
     }
 }

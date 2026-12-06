@@ -21,10 +21,24 @@ ui_print "  ╚═════════════════════�
 ui_print " "
 
 # ---------- 1. 环境门禁 ----------
-# 支持基线：Android 12（API 31）及以上
-# 与 module.yaml 的 compatibility.androidMinApi 保持一致
-if [ -z "$API" ] || [ "$API" -lt 31 ]; then
-  abort "! 需要 Android 12 (API 31) 及以上，当前 API: ${API:-未知}"
+# 支持基线：Android 12（API 31）及以上；与 module.yaml 的 androidMinApi 保持一致。
+# 先验证纯十进制整数，避免 [ "$API" -lt 31 ] 在空值/非数字输入上报错后继续安装。
+_api_supported() {
+  case "$1" in
+    ''|*[!0-9]*|0[0-9]*|*[0-9][0-9][0-9][0-9]*) return 2 ;;
+  esac
+  [ "$1" -ge 31 ] 2>/dev/null
+}
+
+if _api_supported "$API"; then
+  :
+else
+  _api_status=$?
+  if [ "$_api_status" -eq 2 ]; then
+    abort "! API 必须是十进制整数，当前值: ${API:-空}"
+  else
+    abort "! 需要 Android 12 (API 31) 及以上，当前 API: ${API:-未知}"
+  fi
 fi
 
 # 仅支持 arm64

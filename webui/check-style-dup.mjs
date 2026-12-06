@@ -1,129 +1,210 @@
 /**
  * 重复样式检测器
  *
- * 用法：node _dupcheck.mjs
+ * 用法：node check-style-dup.mjs
  *
- * 比较 `src/theme.css`（共享层）与各页面 `<style scoped>` 里的
- * **顶层类定义**，找出：
- *
- * | 类别 | 含义 | 处理 |
- * |---|---|---|
- * | **完全相同** | 页面里的定义与 theme.css 逐字一致 | 删页面的（纯冗余） |
- * | **数值不同** | 同名类两边都有、但不是同一份声明 | 人工判断保留哪边 |
- *
- * # 为什么要工具化
- *
- * 手工比对很容易漏 —— 这次就是漏了 LogsPage 的 `.grid` / `.grid__cell` /
- * `.empty`（它们散在 1100+ 行的样式区里）。而 scoped 样式因为多一个
- * `[data-v-xxx]`，**优先级高于 theme.css** ⇒ 漏掉的那个会静默生效，
- * 表现为"改了共享层却没生效"。
+ * 用 PostCSS 解析 `src/theme.css` 与页面 Vue SFC 中的样式块：
+ * 完全相同的完整选择器和声明体属于冗余；同名类在不同范围或声明下出现时提示人工复核。
  */
 
 import { readFileSync, readdirSync } from "node:fs";
+import { dirname, join, relative } from "node:path";
+import { fileURLToPath, pathToFileURL } from "node:url";
+import postcss from "postcss";
+import { parse as parseSfc } from "vue/compiler-sfc";
 
-/** 归一化声明体，便于比较 */
-const norm = (s) =>
-  s
-    .replace(/\/\*[\s\S]*?\*\//g, " ") // 去注释
+const HERE = dirname(fileURLToPath(import.meta.url));
+
+function normalizeSelector(selector) {
+  return selector
+    .replace(/\/\*[\s\S]*?\*\//g, "")
     .replace(/\s+/g, " ")
-    .replace(/\s*:\s*/g, ":")
-    .replace(/\s*;\s*/g, ";")
-    .trim()
-    .replace(/;$/, "");
+    .replace(/\s*([,>+~])\s*/g, "$1")
+    .trim();
+}
 
-/** 从一个 CSS 文本里抽出顶层「选择器 → 声明体」 */
-function topLevel(css) {
-  const map = new Map();
-  // 逐行扫描：选择器行 + 到下一个顶格 } 为止
-  const lines = css.split("\n");
-  for (let i = 0; i < lines.length; i++) {
-    const m = /^\.([a-zA-Z][\w-]*)(\s*[,{])/.exec(lines[i]);
-    if (!m) continue;
-    const sel = m[1];
-    // 收集选择器行（可能跨行，如 `.a ,\n.b {`），找 { 与 }
-    let head = lines[i];
-    let j = i;
-    while (!head.includes("{") && j + 1 < lines.length) {
-      head += lines[++j];
+function classesInSelector(selector) {
+  const classes = new Set();
+  let squareDepth = 0;
+  let quote = "";
+  let escaped = false;
+  for (let i = 0; i < selector.length; i += 1) {
+    const char = selector[i];
+    if (escaped) {
+      escaped = false;
+      continue;
     }
-    let body = head.slice(head.indexOf("{") + 1);
-    let depth = 1 - (head.match(/\{/g)?.length ?? 1) + 1;
-    let k = j + 1;
-    while (k < lines.length && depth > 0) {
-      if (lines[k].includes("{")) depth++;
-      if (lines[k].includes("}")) depth--;
-      if (depth > 0) body += "\n" + lines[k];
-      else body += "\n" + lines[k].replace(/\}.*$/, "");
-      if (depth <= 0) break;
-      k++;
+    if (char === "\\") {
+      escaped = true;
+      continue;
     }
-    // 只关心单选择器（多选择器略过，避免误判）
-    if (/^\.([a-zA-Z][\w-]*)$/.test(lines[i].replace(/[,{].*$/, "").trim())) {
-      if (!map.has(sel)) map.set(sel, norm(body));
+    if (quote) {
+      if (char === quote) quote = "";
+      continue;
     }
+    if (char === "'" || char === '"') {
+      quote = char;
+      continue;
+    }
+    if (char === "[") {
+      squareDepth += 1;
+      continue;
+    }
+    if (char === "]") {
+      squareDepth = Math.max(0, squareDepth - 1);
+      continue;
+    }
+    if (char !== "." || squareDepth !== 0) continue;
+
+    let index = i + 1;
+    let name = "";
+    while (index < selector.length) {
+      const next = selector[index];
+      if (next === "\\" && index + 1 < selector.length) {
+        name += selector[index + 1];
+        index += 2;
+      } else if (/[A-Za-z0-9_-]/.test(next)) {
+        name += next;
+        index += 1;
+      } else {
+        break;
+      }
+    }
+    if (name && /^[A-Za-z_-]/.test(name)) classes.add(name);
   }
+  return classes;
+}
+
+function hasClassSelector(selector) {
+  return classesInSelector(selector).size > 0;
+}
+
+function normalizeDeclarations(rule) {
+  return (rule.nodes ?? [])
+    .filter((node) => node.type === "decl")
+    .map((node) => `${node.prop}:${node.value}${node.important ? "!important" : ""}`)
+    .join(";");
+}
+
+/** Parse complete selectors and their direct declaration bodies, including nested at-rules. */
+export function styleMap(css, from = "<css>") {
+  const root = postcss.parse(css, { from });
+  const map = new Map();
+  root.walkRules((rule) => {
+    const selector = normalizeSelector(rule.selector);
+    if (!hasClassSelector(selector)) return;
+    const body = normalizeDeclarations(rule);
+    if (body && !map.has(selector)) map.set(selector, body);
+  });
   return map;
 }
 
-const theme = topLevel(readFileSync("src/theme.css", "utf8"));
-
-console.log(`共享层（theme.css）定义了 ${theme.size} 个类\n`);
-
-let dupCount = 0;
-let diffCount = 0;
-
-for (const f of readdirSync("src/pages").filter((x) => x.endsWith(".vue"))) {
-  const path = `src/pages/${f}`;
-  const src = readFileSync(path, "utf8");
-  const sm = /<style[^>]*>([\s\S]*?)<\/style>/.exec(src);
-  if (!sm) continue;
-  const page = topLevel(sm[1]);
-
-  const same = [];
-  const diff = [];
-  for (const [sel, body] of page) {
-    if (!theme.has(sel)) continue;
-    (theme.get(sel) === body ? same : diff).push(sel);
-  }
-
-  if (same.length === 0 && diff.length === 0) continue;
-
-  console.log(`== ${f}`);
-  if (same.length) {
-    console.log(`   🔴 与共享层**完全相同**（应删除，纯冗余）：`);
-    for (const s of same) console.log(`      .${s}`);
-    dupCount += same.length;
-  }
-  if (diff.length) {
-    console.log(`   ⚠️  同名但**内容不同**（scoped 优先级更高，会覆盖共享层）：`);
-    for (const s of diff) {
-      console.log(`      .${s}`);
-      console.log(`         theme : ${theme.get(s).slice(0, 90)}`);
-      console.log(`         page  : ${page.get(s).slice(0, 90)}`);
-    }
-    diffCount += diff.length;
-  }
-  console.log("");
-}
-
-console.log(`小结：纯重复 ${dupCount} 处，冲突 ${diffCount} 处`);
-
-/**
- * 退出码：有纯重复就失败
- *
- * 本脚本挂在 `npm run build` 里当门禁（见 `package.json`），
- * 因此必须用**非零退出码**表示失败，否则门禁形同虚设。
- *
- * 「冲突」（同名但内容不同）只警告不失败 —— 它可能是有意为之的
- * scoped 覆盖（某页确实要微调）。但**纯重复**一定是遗漏：那份声明
- * 在共享层里已经有一模一样的一份，留着它只会让优先级更难推理。
- */
-if (dupCount > 0) {
-  console.log(
-    `\n✗ 有 ${dupCount} 处定义与共享层完全重复。\n` +
-      `  请删掉页面里那一份 —— scoped 样式优先级更高，会覆盖共享层，\n` +
-      `  造成"改了 theme.css 却没生效"的假象。`,
+export function compareStyleMaps(theme, page) {
+  const themeClasses = new Set(
+    [...theme.keys()].flatMap((selector) => [...classesInSelector(selector)]),
   );
-  process.exit(1);
+  const identical = [];
+  const different = [];
+  const matchingTheme = new Map();
+  for (const [selector, body] of page) {
+    const pageClasses = classesInSelector(selector);
+    if (![...pageClasses].some((name) => themeClasses.has(name))) continue;
+    if (theme.has(selector) && theme.get(selector) === body) {
+      identical.push(selector);
+      continue;
+    }
+    different.push(selector);
+    matchingTheme.set(
+      selector,
+      [...theme.keys()].filter((themeSelector) =>
+        [...classesInSelector(themeSelector)].some((name) => pageClasses.has(name)),
+      ),
+    );
+  }
+  return { identical, different, matchingTheme, theme, page };
 }
-console.log("✓ 无重复定义");
+
+export function compareStyleDefinitions(themeCss, pageCss) {
+  return compareStyleMaps(
+    styleMap(themeCss, "<theme.css>"),
+    styleMap(pageCss, "<page-style>"),
+  );
+}
+
+export function extractStyleBlocks(sfc, filename = "<component.vue>") {
+  const { descriptor, errors } = parseSfc(sfc, { filename });
+  if (errors.length) {
+    throw new Error(errors.map((error) => String(error)).join("; "));
+  }
+  return descriptor.styles.map((style) => style.content);
+}
+
+/** Recursively collect Vue page files rather than scanning only the first directory level. */
+export function findVueFiles(directory) {
+  const out = [];
+  for (const entry of readdirSync(directory, { withFileTypes: true })) {
+    const path = join(directory, entry.name);
+    if (entry.isDirectory()) out.push(...findVueFiles(path));
+    else if (entry.isFile() && entry.name.endsWith(".vue")) out.push(path);
+  }
+  return out.sort();
+}
+
+export function runStyleCheck(rootDir = HERE, log = console.log) {
+  const themeCss = readFileSync(join(rootDir, "src/theme.css"), "utf8");
+  const theme = styleMap(themeCss, "src/theme.css");
+  let duplicateCount = 0;
+  let differenceCount = 0;
+  log(`共享层（theme.css）定义了 ${theme.size} 个选择器\n`);
+
+  for (const file of findVueFiles(join(rootDir, "src/pages"))) {
+    const source = readFileSync(file, "utf8");
+    const pageMap = new Map();
+    for (const css of extractStyleBlocks(source, file)) {
+      for (const [selector, body] of styleMap(css, file)) {
+        if (!pageMap.has(selector)) pageMap.set(selector, body);
+      }
+    }
+
+    const { identical, different, matchingTheme } = compareStyleMaps(theme, pageMap);
+    if (!identical.length && !different.length) continue;
+
+    log(`== ${relative(rootDir, file).replaceAll("\\", "/")}`);
+    if (identical.length) {
+      log("   🔴 与共享层完全相同（应删除，纯冗余）：");
+      for (const selector of identical) log(`      ${selector}`);
+      duplicateCount += identical.length;
+    }
+    if (different.length) {
+      log("   ⚠️ 同名类定义不同或选择器范围不同（需人工确认是否覆盖）：");
+      for (const selector of different) {
+        log(`      page ${selector} : ${pageMap.get(selector).slice(0, 90)}`);
+        for (const themeSelector of matchingTheme.get(selector) ?? []) {
+          log(`      theme ${themeSelector} : ${theme.get(themeSelector).slice(0, 90)}`);
+        }
+      }
+      differenceCount += different.length;
+    }
+    log("");
+  }
+
+  log(`小结：纯重复 ${duplicateCount} 处，潜在同名类重叠 ${differenceCount} 处`);
+  if (duplicateCount > 0) {
+    log(
+      `\n✗ 有 ${duplicateCount} 处定义与共享层完全重复。\n` +
+        `  请删掉页面里那一份 —— scoped 样式优先级更高，会覆盖共享层，\n` +
+        `  造成"改了 theme.css 却没生效"的假象。`,
+    );
+  } else {
+    log("✓ 无重复定义");
+  }
+  return { duplicateCount, differenceCount };
+}
+
+const isMain =
+  process.argv[1] !== undefined &&
+  pathToFileURL(process.argv[1]).href === import.meta.url;
+if (isMain) {
+  const { duplicateCount } = runStyleCheck();
+  if (duplicateCount > 0) process.exitCode = 1;
+}

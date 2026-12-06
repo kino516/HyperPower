@@ -43,6 +43,17 @@
 /// 记一条，既不丢信息也不刷屏。
 pub const SLEEP_EVENT_MIN_GAP_S: u64 = 300;
 
+/// 充电巡检的周期（秒）：常态遵循配置，收紧期仍最多每秒检查一次。
+/// 空闲巡检由 worker 的 uevent/兜底策略单独控制。
+pub fn charging_patrol_interval_s(configured_s: u32, tightening: bool) -> u64 {
+    let configured = u64::from(configured_s.clamp(1, 60));
+    if tightening {
+        configured.min(1)
+    } else {
+        configured
+    }
+}
+
 /// 休眠事件要不要记录的**纯决策**
 ///
 /// # 参数
@@ -110,6 +121,15 @@ mod tests {
     #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
     use super::*;
+
+    #[test]
+    fn 充电巡检遵循配置且收紧时保持一秒() {
+        assert_eq!(charging_patrol_interval_s(3, false), 3);
+        assert_eq!(charging_patrol_interval_s(12, false), 12);
+        assert_eq!(charging_patrol_interval_s(0, false), 1);
+        assert_eq!(charging_patrol_interval_s(60, false), 60);
+        assert_eq!(charging_patrol_interval_s(60, true), 1);
+    }
 
     /// 走完一次「进入 → 退出」，返回两次决策
     fn cycle(since_last_s: Option<u64>) -> ((bool, bool, bool), (bool, bool, bool)) {

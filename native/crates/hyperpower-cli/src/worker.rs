@@ -4,7 +4,7 @@
 //!
 //! | 项 | 设定 |
 //! |---|---|
-//! | 充电中巡检 | **1~3 秒**（须落在系统覆盖窗口内） |
+//! | 充电中巡检 | `control.patrol_s`（1~60秒）；收紧态最快1秒 |
 //! | 空闲巡检 | 10~30 秒 |
 //! | 定时器 | **`timerfd`**（不用会漂移的 sleep 循环） |
 //! | 时间基准 | **`CLOCK_BOOTTIME`** —— 息屏挂起/恢复后计时不错乱 |
@@ -83,27 +83,10 @@ fn install_signal_handlers() -> Result<()> {
     Ok(())
 }
 
-/// 充电中的巡检间隔（秒）
-///
-/// 温控闭环的响应速度由它决定：温度变化后最多 3 秒开始降速。
-const PATROL_CHARGING_S: u64 = 3;
-
-/// **收紧态**的巡检间隔（秒）—— 比常规充电快，用于抢写
-///
-/// # 为什么需要（2026-11-21 真机实测，K90 Pro Max）
-///
-/// 官方 `mca_strategy_buckchg` 在高温档**每约 2 秒**把 `wired_chg_curr`
-/// 抬回 `SIC-BAT` 的下限（42.2℃ 档最低 3 A ≈ 12 W）。模块若仍按 3 秒一拍，
-/// 覆写窗口里实际功率就是官方的值 —— 用户看到的正是
-/// 「设了 3W，功率在 3W / 12W 之间来回跳」。
-///
-/// 压到 1 秒后，模块平均每 2 拍就有 1 拍能赶在官方覆写之后重新压低，
-/// 用户感知到的平均功率从约 (3+12)/2 ≈ 7.5W 降到接近 3~6W。
-///
-/// ⚠️ 只在**收紧态**生效（`Engine::is_tightening`）：正常充电仍用
-///    [`PATROL_CHARGING_S`]。加密采样只是为了抢写，不是为了全局提速 ——
-///    每拍都要采样 + 决策 + 可能写节点，常态加密纯属浪费。
-const PATROL_TIGHTEN_S: u64 = 1;
+/// **收紧态**每秒巡检一次，用于在官方策略覆盖后及时重新应用安全限流。
+/// 常态充电巡检周期遵循 `control.patrol_s`；空闲轮询仍由 uevent/兜底策略决定。
+/// 为什么收紧态需要更快：K90 Pro Max 的 `mca_strategy_buckchg` 高温档约每2秒
+/// 抬回 `wired_chg_curr`；1秒轮询让模块有机会在下一次官方覆盖后及时写回。
 
 /// 空闲巡检间隔（秒）—— **仅在 uevent 不可用时**作为插拔的感知渠道
 ///
@@ -161,7 +144,7 @@ const MIN_STEP_INTERVAL_S: u64 = 2;
 // 150~525ms，界面"卡一下"。
 //
 // 现在客户端由 `light_step` 立即服务、**不跑拍**，因此这个限流没有意义了。
-// 拍与拍的间隔由巡检周期（充电 3s / 空闲 15s）决定，见主循环 ②。
+// 拍与拍的间隔由巡检周期（充电遵循 control.patrol_s / 空闲 15s）决定，见主循环 ②。
 
 // ============================================================
 //  单实例锁
@@ -593,7 +576,7 @@ pub fn run() -> Result<()> {
     //
     // | 源 | 期望行为 |
     // |---|---|
-    // | `timerfd` 到期 | 按巡检间隔跑一拍（充电 3s / 空闲 15s） |
+    // | `timerfd` 到期 | 按巡检间隔跑一拍（充电 `control.patrol_s` / 空闲 15s） |
     // | `power_supply` uevent | **提前**唤醒，让插拔被尽快感知 |
     //
     // ⚠️ 若"收到 uevent 就跑一拍"，主循环会变成**忙循环** —— 实测本机
@@ -779,7 +762,7 @@ pub fn run() -> Result<()> {
         //
         // | # | 条件 | 理由 |
         // |---|---|---|
-        // | a | 距上一拍 ≥ 巡检周期 | 正常闭环节奏（充电 3s / 空闲 15s） |
+        // | a | 距上一拍 ≥ 巡检周期 | 正常闭环节奏（充电 `control.patrol_s` / 空闲 15s） |
         // | b | **刚从休眠中被唤醒** | 可能是刚插电；休眠期不采样，缓存值不可信 |
         //
         // # 为什么不再看"有没有客户端"
@@ -794,12 +777,12 @@ pub fn run() -> Result<()> {
         // ⚠️ 条件 b 的 `MIN_STEP_INTERVAL_S` 下限防的是 uevent 风暴：
         //    风暴只会让 poll 空转，不会刷拍。
         let charging_now = engine.is_charging();
+        let configured_patrol_s = engine.cfg.get_u32("control.patrol_s").clamp(1, 60);
         let interval_s = if charging_now {
-            if engine.is_tightening() {
-                PATROL_TIGHTEN_S
-            } else {
-                PATROL_CHARGING_S
-            }
+            crate::sleep_events::charging_patrol_interval_s(
+                configured_patrol_s,
+                engine.is_tightening(),
+            )
         } else {
             PATROL_IDLE_S
         };
@@ -880,11 +863,10 @@ pub fn run() -> Result<()> {
             }
         } else {
             let base = if charging {
-                if engine.is_tightening() {
-                    PATROL_TIGHTEN_S
-                } else {
-                    PATROL_CHARGING_S
-                }
+                crate::sleep_events::charging_patrol_interval_s(
+                    configured_patrol_s,
+                    engine.is_tightening(),
+                )
             } else {
                 PATROL_IDLE_S
             };
@@ -894,8 +876,8 @@ pub fn run() -> Result<()> {
                 // ⚠️ 取"**距下一拍还差多久**"，而不是固定再等一个周期。
                 //
                 // 旧写法每次都等满 `base`，于是**每次客户端唤醒都会把
-                // 定时器往后推**：WebUI 每 3 秒轮询一次、充电巡检也是
-                // 3 秒 —— 控制拍会被无限推迟，只有客户端唤醒时才会随机跑一拍。
+                // 定时器往后推**：WebUI 每 3 秒轮询一次、充电巡检周期可与之相同
+                // —— 控制拍会被无限推迟，只有客户端唤醒时才会随机跑一拍。
                 // 现在按 `last_step` 算剩余时间，控制节奏与客户端完全解耦。
                 let elapsed = last_step.map_or(base, |t| t.elapsed().as_secs());
                 base.saturating_sub(elapsed).max(1)

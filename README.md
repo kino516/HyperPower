@@ -75,10 +75,10 @@
 | 模块 id | `a_hyperpower` —— `a_` 前缀让模块在 KernelSU 列表**排序靠前** |
 | 数据目录 | `/data/adb/hyperpower`（全新项目，不继承旧 `thermo_charge` 配置） |
 | 形态 | root 常驻原生守护进程 + WebUI（APP 由独立仓库维护） |
-| 引擎 | Rust（stable）单二进制 |
+| 引擎 | Rust 1.99.0（stable）单二进制 |
 | 支持基线 | **Android 12（API 31）及以上**，**仅 arm64-v8a** |
-| 当前版本 | **v1.1.4**（见[版本历史](#版本历史)） |
-| 实现状态 | 后端 / WebUI / 检测 / 多模式 / 充电历史 **全部完成**并真机验收 |
+| 当前源码 / Release 版本 | **v1.1.5**（见[版本历史](#版本历史)） |
+| 实现状态 | 核心功能已完成并有历史真机验证记录；`sc_tuisoc` release/off 与卸载恢复仍需真机闭环验证 |
 | 许可 | [GPL-3.0](LICENSE) |
 
 ---
@@ -89,7 +89,7 @@
 |---|---|---|
 | 四模式 | 保守 / 官方 / 极速 / 自定义，四套**互相独立**的配置 | `ctl mode list` |
 | 夜间模式 | 指定时段自动切到某模式，时段结束后还原 | `ctl set night.enabled=true` |
-| 充电上限 | 充到设定值即停，含定期满充校准 | `ctl limit on 90` |
+| 充电上限 | 充到设定值即停，含定期满充校准 | `ctl limit set 90`（设值并启用） |
 | PPS 解锁 | 让第三方 PPS 充电头也能触发快充，可选金标动画 | `ctl addon on pps` |
 | 充电历史 | 每次充电记录温度 / 功率 / 限流值 / 电量曲线 | `ctl history list` |
 | 设备自适应 | 节点、档位、功率上限全部靠上设备检测得到 | `hyperpower probe` |
@@ -151,7 +151,7 @@
 ```sh
 ctl mode list                 # 四种模式 + 当前生效的是哪个
 ctl mode switch turbo         # 切换模式（会保存旧的、装载新的）
-ctl limit on 90               # 打开充电上限并设为 90%
+ctl limit set 90              # 设置目标为 90% 并启用充电上限
 ctl limit show                # 目标值、驱动实际生效值、写入次数
 ctl set night.enabled=true    # 打开夜间模式
 ctl addon on pps              # 开启 PPS 解锁
@@ -254,16 +254,16 @@ ctl set night.mode=conservative   # 时段内使用：conservative / official / 
 ### 怎么用
 
 ```sh
-ctl limit on 90        # 打开并设定为 90%
+ctl limit set 90       # 设置目标为 90% 并启用
 ctl limit off          # 关掉（注意：见下方「关闭的语义」）
 ctl limit show         # 看状态：目标值、驱动实际生效值、写入次数
 ```
 
 界面：**控制 → 充电上限**。
 
-可设范围**因机型而异**：检测跑过之后按本机档案来，未跑检测时用通用区间
-`55 ~ 100`（下限 55 来自真机驱动报错信息
-`Charge control end_threshold should be within [55 100]`）。
+对外可设范围为 **60 ~ 100**：配置层和 WebUI 最低值均为 60；检测后还会按本机档案范围校验。
+addon 内部的 `SOC_FALLBACK_MIN=55` 只在设备检测档案尚未注入时作为兜底，**不代表用户可通过配置设为 55~59**。
+驱动报错 `Charge control end_threshold should be within [55 100]` 说明的是该设备驱动能力下界，不改变模块对外的 60% 下限。
 
 ### 定期满充
 
@@ -639,7 +639,8 @@ service.sh
 | 本机 host | **`x86_64-pc-windows-gnu`** —— **无需** Visual Studio Build Tools（可省约 3 GB） |
 | Android target | `aarch64-linux-android` |
 | NDK | **r29**（`29.0.14206865`） |
-| WebUI | Vite + TypeScript + pnpm |
+| Node | Node.js 24 LTS（本机工具位于 `D:\AITools\node`） |
+| WebUI | Vite + TypeScript + npm（仓库使用 `package-lock.json`） |
 
 ### 本机一次性配置
 
@@ -654,10 +655,10 @@ rustup target add aarch64-linux-android --toolchain 1.99.0
 
 ### 构建时环境变量
 
+本机 Rust、NDK、Node 与常用工具统一安装在 `D:\AITools`。每个新 PowerShell shell 运行：
+
 ```powershell
-$sc = "$env:USERPROFILE\.rustup\toolchains\1.99.0-x86_64-pc-windows-gnu\lib\rustlib\x86_64-pc-windows-gnu\bin\self-contained"
-$ndk = "D:\Android\android-ndk-r29\toolchains\llvm\prebuilt\windows-x86_64\bin"
-$env:Path = "$ndk;$sc;$env:USERPROFILE\.cargo\bin;$env:Path"
+. D:\AITools\env.ps1
 ```
 
 > [!WARNING]
@@ -666,9 +667,9 @@ $env:Path = "$ndk;$sc;$env:USERPROFILE\.cargo\bin;$env:Path"
 > 1. **必须让 `default-host` 指向 GNU**：`rust-toolchain.toml` 中的 `1.99.0`
 >    会以 default host 补全；若为 msvc 则报 `linker 'link.exe' not found`。
 > 2. **`dlltool` 相关依赖**：`windows-sys 0.61`（被 `clap` / `walkdir` 等引入）在
->    **本机构建**时需用 `dlltool` 生成导入库。把上面的 `self-contained` 目录加进 PATH 后
->    可以正常构建 —— 实测 `cargo test --workspace` 在本机跑满 **477 项**（含
->    `hyperpower-cli`）。`xtask` 仍刻意不用 `clap` / `walkdir`，只为少一层依赖面。
+>    **本机构建**时需用 `dlltool` 生成导入库。`. D:\AITools\env.ps1` 会注入本机工具目录；
+>    最近一次已验证 Windows 基线为 `cargo test --workspace` **492 passed**（含 `hyperpower-cli`，2026-12-06）；后续未提交代码变化尚未重跑全量门禁。
+>    `xtask` 仍刻意不用 `clap` / `walkdir`，只为少一层依赖面。
 
 ### 常用命令
 
@@ -676,15 +677,15 @@ $env:Path = "$ndk;$sc;$env:USERPROFILE\.cargo\bin;$env:Path"
 # 在项目根目录下执行
 
 # 交叉编译
-cargo xtask build
+cargo xtask build --variant release
 
 # 质量检查（格式 + clippy + 测试）
 cargo xtask check
 
-# 构建 WebUI 产物（**必须在 pack 之前**：pack 只复制 module/src，不构建 WebUI）
+# 构建 WebUI 产物（**必须在 pack 之前**：pack 不构建 WebUI，但会断言入口、JS、script、Monet/insets 引用及无 crossorigin）
 cargo xtask webui
 
-# 组装模块 zip（含 SHA-256 与 16 KB 对齐检查）
+# 组装模块 zip（禁文件反向断言 + webroot + SHA-256 + 16 KB 对齐检查）
 cargo xtask pack
 
 # 推到设备并安装
@@ -731,7 +732,8 @@ cargo xtask install --via ksud
 
 | 版本 | 要点 |
 |---|---|
-| **1.1.4** | MTK `sc_tuisoc` 充电上限方言（chagall）；夜间模式边界准点唤醒（不再晚 5 分钟）；更多页「检查更新」 |
+| **1.1.5** | 修正 0 W 收紧的驱动语义；抑制功率闭环振荡；外部链接改由系统浏览器打开（2026-11-21） |
+| 1.1.4 | MTK `sc_tuisoc` 充电上限方言（chagall）；夜间模式边界准点唤醒（不再晚 5 分钟）；更多页「检查更新」 |
 | 1.1.3 | 跟随 SOC：回差 2%→0，停在目标下方 1% 时自动补到目标 |
 | 1.1.2 | 新增「按 SOC 限制」（`limit.follow_soc`）：上限跟随电量计 SOC，图标同步显示 SOC |
 | 1.1.1 | 修复标准 `power_supply` 充电上限：截止按系统电量、不再改写图标；目标 100% = 不限（释放使能位） |

@@ -462,8 +462,8 @@ export interface ThermalSection {
    * ⚠️ 是功率不是电流（2026-10-14 改）。用户反馈「控制电流不够直白」——
    * 瓦是充电器/快充协议的通用标注单位，而安培要知道电压才能换算成"多快"。
    *
-   * `0` = **停止充电**（注意与 `ControlSection.target_power_w` 的 `0`
-   * 语义相反，那个是"不限制"）。
+   * `0` = 降到本机可生效的最低电流（约 3 W），不是真正停止充电。
+   * 与 `ControlSection.target_power_w` 的 `0` 语义相反，后者是"不限制"。
    */
   tighten_power_w: number;
   tighten_temp: number;
@@ -499,6 +499,18 @@ export interface NightSection {
   end: string;
   /** 目标模式 id（conservative / official / turbo / custom） */
   mode: string;
+}
+
+/** `records list` 的清理范围说明 */
+export interface RecordsScopeResult {
+  scope: string[];
+  kept: string[];
+}
+
+/** `records clear` 的提交结果 */
+export interface RecordsClearResult extends RecordsScopeResult {
+  cleared: boolean;
+  note: string;
 }
 
 /** 曲线的一段 */

@@ -332,11 +332,9 @@ pub const KEYS: &[KeySpec] = &[
         },
     ),
     spec("thermal.delay_s", KeyKind::Int { min: 0, max: 120 }),
-    // ⚠️ 0 = **停止充电**（用户把「降到多少」滑块拖到最左端）
-    //
-    // 与下面的 `control.target_power_w` **语义相反** —— 那个 0 是"不限制"。
-    // 用户拖到最左端时期望的是"别充了"，而不是"随便充"（后者用最右端
-    // 的「不减速」表达）。见 `hyperpower_core::Config::tighten_power_w` 的文档。
+    // ⚠️ 0 = **降到本机最低可生效电流**（约 0.7 A / 3 W），不是停止充电。
+    // 与下面的 `control.target_power_w` 语义相反：后者的 0 是“不限制功率”。
+    // 收紧路径永不写电流 0，因为驱动会把它解释为解除限制。
     //
     // 上限 300 W 只是兜底；真正生效的上限是本机档案的
     // `capabilities.power.max_w`（由 `validate_against` / `clamp_to` 管）。
@@ -550,14 +548,14 @@ pub fn default_config() -> Value {
             // ControlLaw::Ramp  => ramp_target(…),    // ← 用 tighten_power_w
             // ```
             //
-            // ⇒ 默认 `curve` 时，用户在界面上设的「降到多少」**被静默忽略**：
+            // ⇒ 若用户切换到 `curve`，界面上设的「降到多少」会被忽略：
             //
             // | 用户设 | 到 45℃ 实际降到 | 说明 |
             // |---|---|---|
-            // | 10 W | **2.8 W** | 走的是 `curve` 末段，用户设定没生效 |
+            // | 10 W | **2.8 W** | 默认曲线各段均为 0.7 A 物理地板，与用户设定无关 |
             // | 0（停止充电） | **2.8 W** | 同上，连"停止充电"都做不到 |
             //
-            // 连带影响：四种模式的 `tighten_power_w` 差异（保守 3W / 极速 28W）**全部失效**
+            // 连带影响：选择 `curve` 时四种模式的 `tighten_power_w` 差异（保守 3W / 极速 28W）**全部失效**
             // —— 「极速」模式"降得少"这个设计根本没体现出来。
             //
             // 改成 `ramp` 后，界面设的每一个值都真正生效，且
@@ -606,13 +604,14 @@ pub fn default_config() -> Value {
             "min_vbus_uv": 12000000,
             "verify_s": 30
         },
+        // 通用保守兜底曲线：所有节点保持 700mA 物理地板，不嵌入任一机型的实测电流。
         "curve": [
-            {"t_max": 38.0, "curr": 18400000},
-            {"t_max": 40.0, "curr": 12000000},
-            {"t_max": 41.0, "curr": 9000000},
-            {"t_max": 42.0, "curr": 7000000},
-            {"t_max": 43.0, "curr": 5000000},
-            {"t_max": 44.0, "curr": 2500000},
+            {"t_max": 38.0, "curr": 700000},
+            {"t_max": 40.0, "curr": 700000},
+            {"t_max": 41.0, "curr": 700000},
+            {"t_max": 42.0, "curr": 700000},
+            {"t_max": 43.0, "curr": 700000},
+            {"t_max": 44.0, "curr": 700000},
             {"t_max": 45.0, "curr": 700000}
         ],
         "log": { "level": "info", "csv": true, "max_size_kb": 512 },
@@ -1522,7 +1521,7 @@ impl ConfigStore {
 
         // ② 收紧功率 ≤ 本机功率上限
         //
-        // ⚠️ 这里**要**钳 0：`thermal.tighten_power_w` 的 0 表示"停止充电"，
+        // ⚠️ 这里**要**钳 0：`thermal.tighten_power_w` 的 0 表示“降到本机最低有效电流”，
         //    是**有意义的用户选择**，不是"未设置"。只有当它**大于本机上限**
         //    时才需要修正。
         if let Some(max_w) = caps.power.max_w {
@@ -2244,6 +2243,13 @@ mod tests {
     }
 
     #[test]
+    fn 对外充电上限最低为六十() {
+        let mut store = ConfigStore::with_defaults("x.json");
+        assert!(store.set("limit.soc", "60").is_ok(), "60%必须可设置");
+        assert!(store.set("limit.soc", "59").is_err(), "59%必须拒绝");
+    }
+
+    #[test]
     fn 模式存档可跨进程持久化() {
         let dir = std::env::temp_dir().join(format!(
             "hyperpower_mode_persist_{}_{}",
@@ -2511,6 +2517,10 @@ mod tests {
             .join("config.json")
     }
 
+    fn presets_path() -> std::path::PathBuf {
+        defaults_path().with_file_name("presets.json")
+    }
+
     #[test]
     fn 出厂默认配置文件存在() {
         let p = defaults_path();
@@ -2518,6 +2528,45 @@ mod tests {
             p.is_file(),
             "出厂默认配置不存在：{}（customize.sh 依赖它写入初始配置）",
             p.display()
+        );
+    }
+
+    #[test]
+    fn 默认曲线不含机型实测电流() {
+        let defaults = default_config();
+        let curve = defaults["curve"].as_array().expect("默认 curve 应为数组");
+        assert_eq!(curve.len(), 7, "保持原有七个温度节点");
+        assert!(
+            curve
+                .iter()
+                .all(|point| point.get("curr").and_then(Value::as_i64) == Some(700_000)),
+            "默认曲线只能使用通用的 700mA 物理地板，不嵌入机型能力值：{curve:?}"
+        );
+    }
+
+    #[test]
+    fn 所有预设键都已登记到配置契约() {
+        let text = std::fs::read_to_string(presets_path()).expect("应能读取 presets.json");
+        let file: Value = serde_json::from_str(&text).expect("presets.json 必须是合法 JSON");
+        let presets = file["presets"]
+            .as_array()
+            .expect("presets.json 的 presets 必须为数组");
+        let mut unknown = Vec::new();
+        for preset in presets {
+            let id = preset["id"].as_str().unwrap_or("<missing-id>");
+            let Some(values) = preset["values"].as_object() else {
+                unknown.push(format!("{id}: 缺少 values 对象"));
+                continue;
+            };
+            for key in values.keys() {
+                if lookup(key).is_none() {
+                    unknown.push(format!("{id}.{key}"));
+                }
+            }
+        }
+        assert!(
+            unknown.is_empty(),
+            "预设引用了不在 KEYS 中的配置键：{unknown:?}"
         );
     }
 

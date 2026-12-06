@@ -201,6 +201,31 @@ pub struct Bounds {
 }
 
 impl Bounds {
+    fn validate(self) -> Result<(), CoreError> {
+        if self.curr_max < CURR_FLOOR_ABS_UA {
+            return Err(CoreError::OutOfBounds(format!(
+                "curr_max 必须不少于物理电流下限 {CURR_FLOOR_ABS_UA} μA"
+            )));
+        }
+        if self.curr_floor < CURR_FLOOR_ABS_UA || self.curr_floor > self.curr_max {
+            return Err(CoreError::OutOfBounds(format!(
+                "curr_floor 必须在物理电流下限 {CURR_FLOOR_ABS_UA} μA 与 curr_max 之间"
+            )));
+        }
+        if self.gear_open > self.gear_safe {
+            return Err(CoreError::OutOfBounds(
+                "gear_open、gear_safe 必须满足 open <= safe（档位表上限由档案 gear.max 保证）"
+                    .into(),
+            ));
+        }
+        if !self.hardware_max_c.is_finite() || self.hardware_max_c <= 0.0 {
+            return Err(CoreError::OutOfBounds(
+                "hardware_max_c 必须是有限正数".into(),
+            ));
+        }
+        Ok(())
+    }
+
     /// 从设备能力边界提取
     ///
     /// ⚠️ `curr_max` **对齐到 mA**（见 [`align_ma`]）：
@@ -392,6 +417,10 @@ fn power_cap_curr(sample: &Sample, config: &Config, state: &State, b: Bounds) ->
     // 驱动钳位、要么（更糟）被当成异常值触发重新协商。用 `clamp_ctrl` 抬到
     // 本机最小值，并在 UI 上如实显示"已到本机最低"（见 `ControlPage`）。
     let feedforward = clamp_ctrl(feedforward, b);
+    if !config.closed_loop {
+        // 关闭闭环时仍保留目标功率的前馈上限，但不使用电流/功率反馈校正。
+        return (feedforward, true);
+    }
 
     // ---------- 闭环：按实测功率比例校正 ----------
     let actual = f64::from(sample.power_w());
@@ -507,6 +536,7 @@ pub fn evaluate_with(
             power_cap_ua: None,
         });
     }
+    b.validate()?;
 
     // ---------- 前置门禁 ----------
     if !config.enabled {
@@ -649,7 +679,7 @@ pub fn evaluate_with(
     }
 
     // ---------- 延迟门禁（防误触发） ----------
-    if !state.tightening && state.over_temp_ticks < config.delay_s {
+    if !state.tightening && state.over_temp_s < config.delay_s {
         return Ok(Decision {
             should_write: false,
             gear: state.gear,

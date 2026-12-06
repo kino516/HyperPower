@@ -28,6 +28,14 @@
 
 import { exec } from "kernelsu";
 
+import {
+  buildShellCommand,
+  parseConfigArgs,
+  parseCtlOutput,
+  parseLocalOutput,
+  validateConfigPairs,
+} from "./command";
+import { mockRecords } from "./mock-records";
 import { EXTERNAL_PAGES } from "./update";
 import type { ExternalPage } from "./update";
 
@@ -43,6 +51,8 @@ import type {
   PowerMeasurement,
   ProbeResult,
   NightSection,
+  RecordsClearResult,
+  RecordsScopeResult,
   RuntimeEvent,
   StatusSnapshot,
   ThermalSection,
@@ -565,17 +575,17 @@ function hasBridge(): boolean {
 /**
  * 执行一条 `ctl` 命令（**契约命令**通道：`ctl` → UDS → worker）
  *
- * **只包住可执行文件路径**，参数裸露。
+ * 可执行文件路径与每个参数都分别进行 POSIX shell 引用。
  *
  * `ksu.exec` 把字符串交给 root shell（等价 `sh -c "<字符串>"`），
  * shell 会剥掉引号并按空白切分 argv：
  *
  * | 写法 | 收到的 argv | 结果 |
  * |---|---|---|
- * | `"/path/ctl" limit set 85` | `["limit","set","85"]` | ✅ |
- * | `"/path/ctl" "limit set 85"` | `["limit set 85"]` | ❌ `E_TYPE 未知命令` |
+ * | `'/path/ctl' 'limit' 'set' '85'` | `["limit","set","85"]` | ✅ |
+ * | `'/path/ctl' 'limit set 85'` | `["limit set 85"]` | ❌ `E_TYPE 未知命令` |
  *
- * 参数只允许来自本文件内部 —— 界面层调的是下面的类型化函数。
+ * 参数通过本文件的类型化入口生成；`setConfig` 还会按键与值白名单校验。
  *
  * @param parts 命令与参数（如 `["status"]`）
  * @param timeoutMs 超时；读操作用默认值，写操作传 [`TIMEOUT_WRITE_MS`]
@@ -590,7 +600,7 @@ async function run(
     return mock(parts);
   }
 
-  const line = `"${CTL}" ${parts.join(" ")}`;
+  const line = buildShellCommand(CTL, parts);
 
   let result;
   try {
@@ -603,33 +613,11 @@ async function run(
     throw new ApiError("E_INTERNAL", `无法执行 ctl：${String(e)}`);
   }
 
-  // 契约：失败信息走 stderr，stdout 保持为空
-  const raw = result.stdout.trim() || result.stderr.trim();
-  if (!raw) {
-    throw new ApiError(
-      "E_INTERNAL",
-      result.errno === 127
-        ? "找不到 ctl 入口（模块是否安装完整？）"
-        : `后端无输出（退出码 ${result.errno}）`,
-    );
+  const parsed = parseCtlOutput(result.stdout, result.stderr, result.errno);
+  if (!parsed.ok) {
+    throw new ApiError(parsed.code, parsed.message);
   }
-
-  let parsed: { ok?: boolean; data?: unknown; code?: string; msg?: string };
-  try {
-    parsed = JSON.parse(raw);
-  } catch {
-    throw new ApiError("E_INTERNAL", `响应不是合法 JSON：${raw.slice(0, 120)}`);
-  }
-
-  // ⚠️ 契约提示：`Response` 是 untagged 联合，`{"ok":false,…}` 也可能被
-  //    解析出来。**必须再按 ok 字段判一次**，不能只看形状。
-  if (parsed.ok === true) {
-    return parsed.data ?? {};
-  }
-  if (parsed.ok === false) {
-    throw new ApiError(parsed.code ?? "E_INTERNAL", parsed.msg ?? "未知错误");
-  }
-  throw new ApiError("E_INTERNAL", "响应缺少 ok 字段");
+  return parsed.data;
 }
 
 // ============================================================
@@ -762,7 +750,7 @@ async function runBinary(
     return mock(parts);
   }
 
-  const line = `"${BINARY}" ${parts.join(" ")}`;
+  const line = buildShellCommand(BINARY, parts);
 
   let result;
   try {
@@ -775,24 +763,15 @@ async function runBinary(
     throw new ApiError("E_INTERNAL", `无法执行 HyperPower 后端：${String(e)}`);
   }
 
-  const out = result.stdout.trim();
-  if (!out) {
-    throw new ApiError(
-      "E_INTERNAL",
-      result.stderr.trim() ||
-        (result.errno === 127
-          ? "找不到 HyperPower 后端二进制（模块是否安装完整？）"
-          : `命令无输出（退出码 ${result.errno}）`),
-    );
+  const parsed = parseLocalOutput(
+    result.stdout,
+    result.stderr,
+    result.errno,
+  );
+  if (!parsed.ok) {
+    throw new ApiError(parsed.code, parsed.message);
   }
-
-  // ⚠️ 本地命令的 stdout 是**裸 JSON**（没有 `ok` 包装）——
-  //    与 `ctl` 的契约响应不同，这里不能按 `ok` 字段判定。
-  try {
-    return JSON.parse(out);
-  } catch {
-    throw new ApiError("E_INTERNAL", `响应不是合法 JSON：${out.slice(0, 120)}`);
-  }
+  return parsed.data;
 }
 
 // ============================================================
@@ -853,7 +832,15 @@ export async function openExternalPage(which: ExternalPage): Promise<void> {
     //    实现，不保证含 `/system/bin`。一旦 `am` 找不到就是 errno 127，
     //    会静默降级成"内嵌打开"—— 用户又回到原来那个问题。
     const r = await execGuarded(
-      `/system/bin/am start -a android.intent.action.VIEW -d "${url}" --user 0`,
+      buildShellCommand("/system/bin/am", [
+        "start",
+        "-a",
+        "android.intent.action.VIEW",
+        "-d",
+        url,
+        "--user",
+        "0",
+      ]),
       TIMEOUT_OPEN_MS,
       "打开外部页面",
     );
@@ -1030,8 +1017,11 @@ export async function setConfig(pairs: [string, string][]): Promise<void> {
   if (pairs.length === 0) {
     return;
   }
-  const args = pairs.map(([k, v]) => `${k}=${v}`).join(" ");
-  await run(["set", "--batch", args], TIMEOUT_WRITE_MS);
+  const validated = validateConfigPairs(pairs);
+  if (!validated.ok) {
+    throw new ApiError(validated.code, validated.message);
+  }
+  await run(["set", "--batch", ...validated.args], TIMEOUT_WRITE_MS);
 }
 
 /** 读取设备档案 */
@@ -1218,12 +1208,8 @@ export async function clearHistory(): Promise<void> {
  * 返回后端给出的 `scope`（会清什么）与 `kept`（不碰什么），
  * 供界面在确认弹窗里如实展示 —— 而不是前端自己写一份（那会漂移）。
  */
-export async function clearRecords(): Promise<Record<string, unknown>> {
-  const raw = (await run(["records", "clear"], TIMEOUT_WRITE_MS)) as Record<
-    string,
-    unknown
-  >;
-  return raw;
+export async function clearRecords(): Promise<RecordsClearResult> {
+  return (await run(["records", "clear"], TIMEOUT_WRITE_MS)) as RecordsClearResult;
 }
 
 /**
@@ -1232,9 +1218,8 @@ export async function clearRecords(): Promise<Record<string, unknown>> {
  * 供界面在弹窗里展示清单 —— 文案由后端生成，前端只负责显示，
  * 因此不可能出现「弹窗说清了 A，实际只清了 B」。
  */
-export async function recordsScope(): Promise<Record<string, unknown>> {
-  const raw = (await run(["records", "list"])) as Record<string, unknown>;
-  return raw;
+export async function recordsScope(): Promise<RecordsScopeResult> {
+  return (await run(["records", "list"])) as RecordsScopeResult;
 }
 
 /**
@@ -1443,10 +1428,8 @@ function mock(parts: string[]): unknown {
   // 真实后端走 UDS 落盘；演示模式必须让开关/选项点得动，
   // 否则用户在浏览器里看到的是一张"点了没反应"的假界面。
   if (head === "set") {
-    const batch = sub === "--batch" ? (parts[2] ?? "") : "";
-    const pairs = sub === "--batch" ? batch.split(/\s+/) : [`${sub}=${parts[2] ?? ""}`];
-    for (const pair of pairs) {
-      const [k, v] = pair.split("=");
+    const pairs = parseConfigArgs(parts);
+    for (const [k, v] of pairs) {
       if (k === "limit.full_enabled") demo.fullEnabled = v === "true";
       if (k === "limit.full_after_cycles") demo.fullAfterCycles = Number(v);
       if (k === "limit.full_interval_days") demo.fullIntervalDays = Number(v);
@@ -1498,25 +1481,9 @@ function mock(parts: string[]): unknown {
     };
   }
 
-  // 清空全部记录（演示模式：只回一份与后端同形的清单，不真删）
+  // 清空全部记录（演示模式：按后端契约返回，不真删）
   if (head === "records") {
-    return {
-      cleared: sub === "clear",
-      scope: [
-        "最近事件（含轮转归档）",
-        "充电历史（已完成会话）",
-        "诊断报告",
-        "界面打点日志",
-        "开机记录",
-        "主日志",
-        "守护输出",
-      ],
-      kept: [
-        "config.json（你的全部设置）",
-        "device.json（设备档案 —— 清了模块会停止控制充电）",
-        "presets.json（预设模板）",
-      ],
-    };
+    return mockRecords(sub);
   }
 
   if (head === "status") {

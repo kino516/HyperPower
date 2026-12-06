@@ -371,7 +371,12 @@ pub fn reload_config(runner: &mut AddonRunner, cfg: &ConfigStore) {
                     hyperpower_addons::soc_limit::config::SOC_FALLBACK_MAX,
                 ));
                 if new_cfg.validate_within(rmin, rmax).is_ok() {
+                    let disabled = !new_cfg.enabled;
                     soc.set_config(new_cfg);
+                    // 用户关闭功能时，允许熔断插槽跑关闭清理；若清理仍失败会重新熔断。
+                    if disabled {
+                        slot.recover_if_disabled();
+                    }
                     // 配置已变 → 让它在下一拍就跑，而不是等旧周期
                     slot.reschedule_now();
                 }
@@ -419,6 +424,32 @@ mod tests {
 
     use super::*;
 
+    struct RecoveryTestIo {
+        fail_reads: bool,
+    }
+
+    impl AddonIo for RecoveryTestIo {
+        fn exists(&mut self, _path: &str) -> bool {
+            true
+        }
+
+        fn writable(&mut self, _path: &str) -> bool {
+            true
+        }
+
+        fn read(&mut self, path: &str) -> Result<String, String> {
+            if self.fail_reads {
+                Err(format!("fixture read failure: {path}"))
+            } else {
+                Ok("50".to_string())
+            }
+        }
+
+        fn write(&mut self, _path: &str, _value: &str) -> Result<(), String> {
+            Ok(())
+        }
+    }
+
     #[test]
     fn 出厂默认下各功能均为关闭() {
         let cfg = ConfigStore::with_defaults("x.json");
@@ -438,6 +469,41 @@ mod tests {
         let (slots, problems) = registry::build_all(&bad);
         assert_eq!(slots.len(), 2, "插槽仍在（只是停用）");
         assert!(!problems.is_empty(), "必须记录问题");
+    }
+
+    #[test]
+    fn 关闭熔断的soc_limit会恢复一次清理拍() {
+        let mut cfg = ConfigStore::with_defaults("x.json");
+        cfg.set("limit.enabled", "true").expect("启用测试上限");
+        let mut setup = setup(&cfg);
+        assert!(setup.problems.is_empty());
+
+        let mut io = RecoveryTestIo { fail_reads: false };
+        setup.runner.probe_all(&mut io);
+        io.fail_reads = true;
+        for now_s in [100, 1_000, 2_000] {
+            let ran = setup.runner.tick_due(&mut io, now_s);
+            assert!(ran.contains(&"soc_limit"), "第 {now_s}s 应运行 SOC tick");
+        }
+        assert!(setup
+            .runner
+            .slot("soc_limit")
+            .is_some_and(|slot| slot.is_tripped()));
+
+        cfg.set("limit.enabled", "false").expect("关闭测试上限");
+        reload_config(&mut setup.runner, &cfg);
+        assert!(!setup
+            .runner
+            .slot("soc_limit")
+            .is_some_and(|slot| slot.is_tripped()));
+
+        let ran = setup.runner.tick_due(&mut io, 3_000);
+        assert!(ran.contains(&"soc_limit"), "禁用后应运行一次清理拍");
+        assert_eq!(
+            setup.runner.slot("soc_limit").map(|slot| slot.ticks()),
+            Some(4),
+            "关闭后的第一次tick应由熔断恢复机制安排"
+        );
     }
 
     #[test]

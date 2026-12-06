@@ -493,12 +493,277 @@ fn 未启用时一个字都不写() {
 }
 
 #[test]
-fn release是空操作() {
+fn 控制字方言release保留仍生效的限制() {
     let mut io = FakeIo::hyperos();
     let mut addon = probed(enabled_config(80), &mut io);
+    addon.tick(&mut io, 0);
+    io.write_log.clear();
+
     let outcome = addon.release(&mut io);
+    assert!(outcome.is_ok());
     assert!(!outcome.wrote);
-    assert_eq!(io.writes(), 0, "决策 B：停止干预 = 零写入");
+    assert_eq!(
+        io.writes(),
+        0,
+        "worker shutdown 不应撤销仍启用的 Xiaomi 上限"
+    );
+    assert_eq!(io.files.get(READ).map(String::as_str), Some("80"));
+}
+
+// ============================================================
+//  ②.2 🔴 关闭功能必须撤销**我们自己写进驱动**的上限
+// ============================================================
+//
+// # 2026-12-06 真机事故
+//
+// 用户关闭充电上限后，驱动 `soc_limit` 仍读 90：实测 `current_now=3 mA`、
+// 功率 `0.02 W` —— 充到 90% 就停，界面却显示"未启用"。
+// 根因是小米 `smart_chg` 的控制字是**持久**的驱动状态，而"关闭功能"是零写入。
+//
+// 修复：撤销，但只撤销**仍属于本模块的**那个上限。
+
+#[test]
+fn 关闭功能撤销小米方写过上限() {
+    let mut io = FakeIo::hyperos(); // smart_chg=80 / soc_limit=80
+    let mut addon = probed(enabled_config(90), &mut io);
+    addon.tick(&mut io, 0);
+    assert_eq!(
+        io.files.get(READ).map(String::as_str),
+        Some("90"),
+        "前提：启用时真的把 90 写进了驱动"
+    );
+
+    let mut off = enabled_config(90);
+    off.enabled = false;
+    addon.set_config(off);
+
+    let outcome = addon.tick(&mut io, 1);
+    assert!(outcome.wrote, "撤销是一次真实写入");
+    assert_eq!(
+        io.files.get(READ).map(String::as_str),
+        Some("100"),
+        "关闭功能后上限必须回到 100%，否则用户仍充不满"
+    );
+
+    // 只撤销一次：标记清空后不再重复写
+    let before = io.writes();
+    addon.tick(&mut io, 2);
+    assert_eq!(io.writes(), before, "撤销过一次就不该再写节点");
+}
+
+#[test]
+fn 关闭功能不覆盖别家的上限() {
+    let mut io = FakeIo::hyperos();
+    let mut addon = probed(enabled_config(90), &mut io);
+    addon.tick(&mut io, 0);
+    assert_eq!(io.files.get(READ).map(String::as_str), Some("90"));
+
+    // 系统自带的智能断充把节点改成 80（默认值）⇒ 限制已不由我们负责
+    io.files.insert(READ.to_string(), "80".to_string());
+
+    let mut off = enabled_config(90);
+    off.enabled = false;
+    addon.set_config(off);
+
+    let before = io.writes();
+    let outcome = addon.tick(&mut io, 1);
+    assert!(!outcome.wrote);
+    assert_eq!(io.writes(), before, "已被接管 ⇒ 一个字都不写");
+    assert_eq!(
+        io.files.get(READ).map(String::as_str),
+        Some("80"),
+        "不得覆盖系统自己的上限"
+    );
+}
+
+#[test]
+fn 重启后关闭功能仍能撤销() {
+    // 模拟：启用时写过 90，随后 worker 重启（内存标记清零），用户先关了功能
+    let mut io = FakeIo::hyperos();
+    io.files.insert(READ.to_string(), "90".to_string());
+    seed_state(
+        &mut io,
+        &FullChargeState {
+            applied_soc: Some(90),
+            ..FullChargeState::default()
+        },
+    );
+
+    let mut off = enabled_config(90);
+    off.enabled = false;
+    let mut addon = probed(off, &mut io); // 新进程：`last_written` 是 None
+    let outcome = addon.tick(&mut io, 0);
+
+    assert!(outcome.wrote, "状态文件里的标记必须能撑起这次撤销");
+    assert_eq!(
+        io.files.get(READ).map(String::as_str),
+        Some("100"),
+        "重启不能让用户的 90% 上限变成永久限制"
+    );
+}
+
+#[test]
+fn 标准方言关闭按所有权撤销阈值并归还本模块使能位() {
+    let mut io = FakeIo::k70pro();
+    let mut addon = probed(enabled_config(90), &mut io);
+    addon.tick(&mut io, 0);
+    assert_eq!(io.files.get(STD_CTRL).map(String::as_str), Some("90"));
+    assert_eq!(io.files.get(STD_EN).map(String::as_str), Some("1"));
+    assert_eq!(addon.full_state().applied_soc, Some(90));
+    assert!(addon.full_state().owns_enable);
+
+    let mut off = enabled_config(90);
+    off.enabled = false;
+    addon.set_config(off);
+
+    io.write_log.clear();
+    let outcome = addon.tick(&mut io, 1);
+    assert!(outcome.is_ok(), "标准百分比撤销应验证通过：{outcome:?}");
+    assert_eq!(io.files.get(STD_CTRL).map(String::as_str), Some("100"));
+    assert_eq!(io.files.get(STD_EN).map(String::as_str), Some("0"));
+    assert_eq!(addon.full_state().applied_soc, None);
+    assert!(!addon.full_state().owns_enable);
+    assert_eq!(
+        io.write_log,
+        vec![
+            (STD_CTRL.to_string(), "100".to_string()),
+            (STD_EN.to_string(), "0".to_string()),
+        ],
+        "必须先在 en=1 时恢复阈值，再关闭本模块打开的 en"
+    );
+}
+
+#[test]
+fn 标准方言release恢复上限并关闭本模块打开的en() {
+    let mut io = FakeIo::k70pro();
+    let mut addon = probed(enabled_config(90), &mut io);
+    addon.tick(&mut io, 0);
+    io.write_log.clear();
+
+    let outcome = addon.release(&mut io);
+    assert!(outcome.is_ok(), "release清理失败：{outcome:?}");
+    assert!(outcome.wrote);
+    assert_eq!(io.files.get(STD_CTRL).map(String::as_str), Some("100"));
+    assert_eq!(io.files.get(STD_EN).map(String::as_str), Some("0"));
+    assert_eq!(addon.full_state().applied_soc, None);
+    assert!(!addon.full_state().owns_enable);
+}
+
+#[test]
+fn 标准方言release首次调用也加载持久所有权() {
+    let mut io = FakeIo::k70pro();
+    io.files.insert(STD_CTRL.to_string(), "90".to_string());
+    io.files.insert(STD_EN.to_string(), "1".to_string());
+    seed_state(
+        &mut io,
+        &FullChargeState {
+            applied_soc: Some(90),
+            owns_enable: true,
+            ..FullChargeState::default()
+        },
+    );
+    let mut addon = probed(enabled_config(90), &mut io);
+
+    let outcome = addon.release(&mut io);
+    assert!(
+        outcome.is_ok(),
+        "从磁盘读回的所有权应能执行清理：{outcome:?}"
+    );
+    assert_eq!(io.files.get(STD_CTRL).map(String::as_str), Some("100"));
+    assert_eq!(io.files.get(STD_EN).map(String::as_str), Some("0"));
+    assert_eq!(addon.full_state().applied_soc, None);
+    assert!(!addon.full_state().owns_enable);
+}
+
+#[test]
+fn 标准方言release保留系统原有en且不覆盖外部阈值() {
+    let mut io = FakeIo::k70pro();
+    io.files.insert(STD_EN.to_string(), "1".to_string());
+    let mut addon = probed(enabled_config(90), &mut io);
+    addon.tick(&mut io, 0);
+    assert!(!addon.full_state().owns_enable);
+    io.files.insert(STD_CTRL.to_string(), "80".to_string());
+    io.write_log.clear();
+
+    let outcome = addon.release(&mut io);
+    assert!(outcome.is_ok());
+    assert!(!outcome.wrote);
+    assert!(io.write_log.is_empty(), "不得改写系统接管的阈值/en");
+    assert_eq!(io.files.get(STD_CTRL).map(String::as_str), Some("80"));
+    assert_eq!(io.files.get(STD_EN).map(String::as_str), Some("1"));
+    assert_eq!(addon.full_state().applied_soc, None);
+    assert!(!addon.full_state().owns_enable);
+}
+
+#[test]
+fn 旧状态缺少en所有权字段时默认不取得系统使能位() {
+    let state: FullChargeState =
+        serde_json::from_str(r#"{"applied_soc":90}"#).expect("旧状态 schema 应兼容缺失的新字段");
+    assert_eq!(state.applied_soc, Some(90));
+    assert!(!state.owns_enable);
+}
+
+#[test]
+fn 标准方言en读取失败时release保留所有权且不动阈值() {
+    let mut io = FakeIo::k70pro();
+    let mut addon = probed(enabled_config(90), &mut io);
+    addon.tick(&mut io, 0);
+    io.files.remove(STD_EN);
+    io.write_log.clear();
+
+    let outcome = addon.release(&mut io);
+    assert!(outcome.error.is_some());
+    assert_eq!(addon.full_state().applied_soc, Some(90));
+    assert!(addon.full_state().owns_enable);
+    assert!(io.write_log.is_empty(), "en未知时不得写百分比节点");
+    assert_eq!(io.files.get(STD_CTRL).map(String::as_str), Some("90"));
+}
+
+#[test]
+fn sc_tuisoc的release按所有权恢复到100() {
+    let mut io = FakeIo::mtk_sc_tuisoc();
+    let mut addon = probed(enabled_config(90), &mut io);
+    addon.tick(&mut io, 0);
+    assert_eq!(io.files.get(MTK_SC_TUISOC).map(String::as_str), Some("90"));
+    io.write_log.clear();
+
+    let outcome = addon.release(&mut io);
+    assert!(outcome.is_ok());
+    assert!(outcome.wrote);
+    assert_eq!(io.files.get(MTK_SC_TUISOC).map(String::as_str), Some("100"));
+    assert_eq!(addon.full_state().applied_soc, None);
+}
+
+#[test]
+fn 关闭时回读失败或写入未生效会保留撤销标记() {
+    let mut io = FakeIo::hyperos();
+    let mut addon = probed(enabled_config(90), &mut io);
+    addon.tick(&mut io, 0);
+    assert_eq!(addon.full_state().applied_soc, Some(90));
+
+    let mut off = enabled_config(90);
+    off.enabled = false;
+    addon.set_config(off);
+
+    // 未知读值不能被当成“系统已接管”，否则重试标记会丢失。
+    io.files.remove(READ);
+    io.write_log.clear();
+    addon.tick(&mut io, 1);
+    assert_eq!(addon.full_state().applied_soc, Some(90));
+    assert!(io.write_log.iter().all(|(path, _)| path != CTRL));
+
+    // 即使 write() 返回成功，读回仍是原限制也必须保留标记并重试。
+    io.files.insert(READ.to_string(), "90".to_string());
+    io.write_ignored = true;
+    io.write_log.clear();
+    let outcome = addon.tick(&mut io, 2);
+    assert!(outcome.wrote, "撤销写尝试应体现在 tick outcome 中");
+    assert_eq!(io.files.get(READ).map(String::as_str), Some("90"));
+    assert_eq!(addon.full_state().applied_soc, Some(90));
+    assert!(io
+        .write_log
+        .iter()
+        .any(|(path, value)| path == CTRL && value == "0x640011"));
 }
 
 // ============================================================
@@ -901,19 +1166,19 @@ fn 标准接口目标一百释放使能位() {
     assert_eq!(io.files.get(STD_EN).map(String::as_str), Some("1"));
     assert_eq!(io.files.get(STD_CTRL).map(String::as_str), Some("90"));
 
-    // 改成 100：应只写 en=0，不写 threshold=100
+    // 改成 100：先按所有权写回 threshold=100，再关本模块打开的 en。
     addon.set_config(enabled_config(100));
     addon.tick(&mut io, 1);
 
     assert_eq!(
         io.files.get(STD_EN).map(String::as_str),
         Some("0"),
-        "目标 100% 必须释放使能位，否则驱动仍按 90 停充"
+        "目标 100% 必须归还本模块打开的使能位"
     );
     assert_eq!(
         io.files.get(STD_CTRL).map(String::as_str),
-        Some("90"),
-        "不能写 100 —— 系统电量已 100 时写 100 会直接不充"
+        Some("100"),
+        "必须在 en=1 时先清除仍归本模块所有的阈值"
     );
 
     let s = addon.status();
@@ -1085,9 +1350,9 @@ fn 跟随soc系统满电不可达() {
     assert_eq!(s.detail["soc_in_effect"], false);
 }
 
-/// 跟随模式的目标 100% 仍然是「不限」：释放 en，图标照常同步
+/// 跟随模式的目标 100% 不接管系统原有 en，图标照常同步
 #[test]
-fn 跟随soc目标一百仍为不限() {
+fn 跟随soc目标一百不改系统原有使能位() {
     let mut io = FakeIo::k70pro_follow(97, 92, "Charging");
     io.files.insert(STD_EN.to_string(), "1".to_string());
     io.files.insert(STD_CTRL.to_string(), "90".to_string());
@@ -1097,11 +1362,37 @@ fn 跟随soc目标一百仍为不限() {
     let mut addon = probed(cfg, &mut io);
     addon.tick(&mut io, 0);
 
-    assert_eq!(io.files.get(STD_EN).map(String::as_str), Some("0"));
+    assert_eq!(io.files.get(STD_EN).map(String::as_str), Some("1"));
+    assert_eq!(io.files.get(STD_CTRL).map(String::as_str), Some("90"));
     assert_eq!(io.files.get(FAKE_SOC).map(String::as_str), Some("92"));
     let s = addon.status();
     assert_eq!(s.detail["soc_unlimited"], true);
     assert_eq!(s.detail["soc_in_effect"], false);
+}
+
+#[test]
+fn 跟随soc读取使能位或状态失败时不写上限节点() {
+    let mut io = FakeIo::k70pro_follow(88, 85, "Charging");
+    let mut cfg = enabled_config(90);
+    cfg.follow_soc = true;
+    let mut addon = probed(cfg.clone(), &mut io);
+    io.files.remove(STD_EN);
+    let en_error = addon.tick(&mut io, 0);
+    assert!(en_error.error.is_some());
+    assert!(!io.write_log.iter().any(|(path, _)| path == STD_CTRL));
+
+    let mut io = FakeIo::k70pro_follow(88, 85, "Charging");
+    let mut addon = probed(cfg, &mut io);
+    io.files.remove(STATUS);
+    io.write_log.clear();
+    let status_error = addon.tick(&mut io, 0);
+    assert!(status_error.error.is_some());
+    assert!(
+        !io.write_log
+            .iter()
+            .any(|(path, _)| path == STD_CTRL || path == STD_EN),
+        "状态未知时不得写充电阈值/使能位"
+    );
 }
 
 /// 跟随 SOC 所需节点不全 ⇒ 退回按系统电量，并说明缺什么
@@ -2120,28 +2411,32 @@ fn 解除熔断后立即安排下一拍() {
 /// 实际充到 85 就停。违反 R12「关闭 ≠ 卸载」。
 #[test]
 fn 关闭功能时使能位必须写回零() {
-    // 先模拟"模块已经把 en 开到 1"
+    // 模拟上个 worker 曾写 85 并打开 en；状态文件记录两项所有权。
     let mut io = FakeIo::k70pro();
+    io.files.insert(STD_CTRL.to_string(), "85".to_string());
     io.files.insert(STD_EN.to_string(), "1".to_string());
-
-    // 配置为**未启用**
-    let mut cfg = enabled_config(85);
-    cfg.enabled = false;
-
-    let mut addon = probed(cfg, &mut io);
-    // 直接跑一拍
-    let _ = addon.tick(&mut io, 0);
-
-    let en = io.files.get(STD_EN).map(|s| s.as_str()).unwrap_or("?");
-    assert_eq!(
-        en, "0",
-        "关闭功能后 charge_control_en 必须写回 0（实际 {en}）"
+    seed_state(
+        &mut io,
+        &FullChargeState {
+            applied_soc: Some(85),
+            owns_enable: true,
+            ..FullChargeState::default()
+        },
     );
 
-    // 且确实产生了一次写入（而不是碰巧初始就是 0）
+    let mut cfg = enabled_config(85);
+    cfg.enabled = false;
+    let mut addon = probed(cfg, &mut io);
+    let outcome = addon.tick(&mut io, 0);
+
+    assert!(outcome.is_ok(), "关闭清理失败：{outcome:?}");
+    assert_eq!(io.files.get(STD_CTRL).map(String::as_str), Some("100"));
+    assert_eq!(io.files.get(STD_EN).map(String::as_str), Some("0"));
+    assert_eq!(addon.full_state().applied_soc, None);
+    assert!(!addon.full_state().owns_enable);
     assert!(
         io.write_log.iter().any(|(p, v)| p == STD_EN && v == "0"),
-        "应当真的写过 en=0，写入记录：{:?}",
+        "应当验证并写回 en=0，写入记录：{:?}",
         io.write_log
     );
 }

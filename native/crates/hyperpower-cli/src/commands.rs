@@ -980,10 +980,40 @@ fn preset(ctx: &Ctx<'_>, args: &Value) -> Response {
     }
 }
 
+/// `restore` 写节点前的边界：必须已检测，且不能处于只读/只观测配置。
+fn restore_write_gate(
+    detected: bool,
+    readonly: bool,
+) -> std::result::Result<(), (ErrorCode, String)> {
+    if !detected {
+        return Err((
+            ErrorCode::BadCond,
+            "设备尚未完成检测；先执行完整检测，再使用 restore".to_string(),
+        ));
+    }
+    if readonly {
+        return Err((
+            ErrorCode::Readonly,
+            "当前为只观测/只读模式，restore 不会写入节点".to_string(),
+        ));
+    }
+    Ok(())
+}
+
 /// `restore` —— 交回官方
 fn restore(ctx: &Ctx<'_>, args: &Value) -> Response {
     let hard = flag(args, "hard");
     let caps = &ctx.profile.profile.capabilities;
+    let core_cfg = match ctx.cfg.to_core() {
+        Ok(cfg) => cfg,
+        Err(error) => return Ctx::err(error.code, error.msg),
+    };
+    if let Err((code, message)) = restore_write_gate(
+        caps.detected,
+        core_cfg.observe_only || core_cfg.actuator == hyperpower_core::Actuator::Readonly,
+    ) {
+        return Ctx::err(code, message);
+    }
 
     if hard {
         let gear_safe = caps.gear.safe;
@@ -1815,27 +1845,81 @@ fn probe(ctx: &Ctx<'_>) -> Response {
     }))
 }
 
+/// node-rw 的硬门禁：用户确认、完成完整检测、当前真实处于充电状态。
+fn node_rw_gate(
+    confirmed: bool,
+    full_detection: bool,
+    read_status: impl FnOnce() -> std::result::Result<
+        hyperpower_core::ChargingStatus,
+        (ErrorCode, String),
+    >,
+) -> std::result::Result<(), (ErrorCode, String)> {
+    if !confirmed {
+        return Err((
+            ErrorCode::Confirm,
+            "节点读写测试会临时写入节点，请加 --confirm".to_string(),
+        ));
+    }
+    if !full_detection {
+        return Err((
+            ErrorCode::BadCond,
+            "节点读写测试仅允许在完整检测完成后执行，请先执行 device probe --save".to_string(),
+        ));
+    }
+    let status = read_status()?;
+    if status != hyperpower_core::ChargingStatus::Charging {
+        return Err((
+            ErrorCode::NotCharging,
+            "节点读写测试只允许在实际充电状态执行".to_string(),
+        ));
+    }
+    Ok(())
+}
+
+/// 先读取真实原值，读取失败时绝不退化成写入 0。
+fn run_node_rw(node: &crate::sysfs::Node) -> std::result::Result<(i64, bool), String> {
+    let original = node
+        .read_i64()
+        .map_err(|e| format!("读取档位节点原值失败：{e:#}"))?;
+    let write_ok = node
+        .write_and_verify(&original.to_string())
+        .map_err(|e| format!("节点读写测试失败：{e:#}"))?;
+    Ok((original, write_ok))
+}
+
 /// `test` —— 环境自检
 fn test(ctx: &Ctx<'_>, args: &Value) -> Response {
     let sub = arg(args, 0);
 
     if sub.as_deref() == Some("node-rw") {
-        if !flag(args, "confirm") {
-            return Ctx::err(
-                ErrorCode::Confirm,
-                "节点读写测试会临时写入节点，请加 --confirm",
-            );
+        let full_detection = ctx.profile.profile.capabilities.detected
+            && ctx.profile.profile.probe_meta.method == "full";
+        let gate = node_rw_gate(flag(args, "confirm"), full_detection, || {
+            let status = ctx
+                .nodes
+                .battery_status
+                .as_ref()
+                .ok_or((ErrorCode::NoNode, "电池状态节点不可用".to_string()))?;
+            let raw = status
+                .read()
+                .map_err(|e| (ErrorCode::BadCond, format!("读取电池状态失败：{e:#}")))?;
+            Ok(hyperpower_core::ChargingStatus::parse(&raw))
+        });
+        if let Err((code, message)) = gate {
+            return Ctx::err(code, message);
         }
         let Some(ctrl) = &ctx.nodes.ctrl else {
             return Ctx::err(ErrorCode::NoNode, "档位节点不可用");
         };
-        let orig = ctrl.read_i64().unwrap_or(0);
-        let write_ok = ctrl.write_and_verify(&orig.to_string()).unwrap_or(false);
+        let (orig, write_ok) = match run_node_rw(ctrl) {
+            Ok(result) => result,
+            Err(message) => return Ctx::err(ErrorCode::BadCond, message),
+        };
         return ctx.data(json!({
             "node": ctrl.path_str(),
             "original": orig,
             "write_ok": write_ok,
-            "note": "写入的是原值（零副作用验证）",
+            "note": "写入的是刚读到的原值（零副作用验证）",
         }));
     }
 
@@ -1896,7 +1980,7 @@ fn help() -> Response {
             "limit show|probe|set|on|off",
             "addon list|show|on|off|reset",
             "data stats|export|import|purge",
-            "probe | test [node-rw --confirm] | help",
+            "probe | test [node-rw --confirm（仅完整检测且充电中）] | help",
         ],
     }))
 }
@@ -1919,6 +2003,54 @@ mod tests {
     #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
     use super::*;
+
+    #[test]
+    fn restore遵守检测和只观测门禁() {
+        assert_eq!(
+            restore_write_gate(false, false).unwrap_err().0,
+            ErrorCode::BadCond,
+            "未检测时不允许写入恢复值"
+        );
+        assert_eq!(
+            restore_write_gate(true, true).unwrap_err().0,
+            ErrorCode::Readonly,
+            "只读/只观测时不允许写节点"
+        );
+        assert!(restore_write_gate(true, false).is_ok());
+    }
+
+    #[test]
+    fn node_rw必须确认完整检测且正在充电() {
+        let mut status_reads = 0;
+        let no_confirm = node_rw_gate(false, true, || {
+            status_reads += 1;
+            Ok(hyperpower_core::ChargingStatus::Charging)
+        });
+        assert_eq!(no_confirm.unwrap_err().0, ErrorCode::Confirm);
+        assert_eq!(status_reads, 0, "未确认时不应读取或写节点");
+
+        let quick_probe = node_rw_gate(true, false, || {
+            status_reads += 1;
+            Ok(hyperpower_core::ChargingStatus::Charging)
+        });
+        assert_eq!(quick_probe.unwrap_err().0, ErrorCode::BadCond);
+        assert_eq!(status_reads, 0, "完整检测门禁失败时不应读取状态");
+
+        let full_but_idle = node_rw_gate(true, true, || Ok(hyperpower_core::ChargingStatus::Full));
+        assert_eq!(full_but_idle.unwrap_err().0, ErrorCode::NotCharging);
+
+        let charging = node_rw_gate(true, true, || Ok(hyperpower_core::ChargingStatus::Charging));
+        assert!(charging.is_ok());
+    }
+
+    #[test]
+    fn node_rw原值读取失败时返回错误而不写零() {
+        let missing =
+            std::env::temp_dir().join(format!("hyperpower_node_rw_missing_{}", std::process::id()));
+        let node = crate::sysfs::Node::new(missing.to_string_lossy().as_ref());
+        let error = run_node_rw(&node).unwrap_err();
+        assert!(error.contains("读取档位节点原值失败"), "实际错误：{error}");
+    }
 
     fn ctx_with(
         cfg: ConfigStore,
@@ -2382,6 +2514,35 @@ mod tests {
             env!("CARGO_PKG_VERSION"),
             version,
             "Cargo 版本与 module.prop 的 version 不一致 —— 发版时需同步两处"
+        );
+    }
+
+    /// versionCode 按 major*1000 + minor*100 + patch 编码，避免和 version 脱节。
+    #[test]
+    fn version_code与semver版本同步() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .ancestors()
+            .nth(3)
+            .expect("应能定位到仓库根");
+        let prop = root.join("module/src/module.prop");
+        let text = std::fs::read_to_string(&prop)
+            .unwrap_or_else(|e| panic!("读取 {} 失败：{e}", prop.display()));
+        let version_code = text
+            .lines()
+            .find_map(|line| line.strip_prefix("versionCode="))
+            .map(str::trim)
+            .expect("module.prop 应有 versionCode= 行")
+            .parse::<u32>()
+            .expect("versionCode 必须是无符号整数");
+        let parts = env!("CARGO_PKG_VERSION")
+            .split('.')
+            .map(|part| part.parse::<u32>().expect("Cargo 版本必须是数字 SemVer"))
+            .collect::<Vec<_>>();
+        assert_eq!(parts.len(), 3, "Cargo 版本必须为 major.minor.patch");
+        let expected = parts[0] * 1_000 + parts[1] * 100 + parts[2];
+        assert_eq!(
+            version_code, expected,
+            "versionCode 必须按 major*1000 + minor*100 + patch 同步"
         );
     }
 

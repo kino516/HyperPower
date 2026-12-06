@@ -5,7 +5,7 @@
 
 | 项 | 值 |
 |---|---|
-| 适用版本 | v1.0.0（`52c510b`，2026-10-21） |
+| 适用版本 | v1.2.0（2026-12-06 全审计修复） |
 | 项目形态 | KernelSU / APatch 模块：root 常驻 Rust 守护进程 + Vue WebUI |
 | 读者 | 接手开发者、代码评审者、自动化代理 |
 | 配套文档 | [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)（怎么运作）· [docs/DECISIONS.md](docs/DECISIONS.md)（为什么）· [docs/HANDOFF.md](docs/HANDOFF.md)（现在做到哪、还差什么） |
@@ -27,7 +27,7 @@
 | 二进制 | `bin/hyperpower`（唯一）；`bin/ctl` / `bin/daemon` 是 shim |
 | 支持基线 | Android 12（API 31）+，仅 arm64-v8a |
 | 配置 | `config.json`，**60 个键 / 11 个分区**（`config_store.rs` 的 `KEYS` 是唯一真源） |
-| 测试基线 | 本机 Windows `cargo test --workspace` = **477 passed**（2026-11-20）；proptest 仅非 Windows |
+| 测试基线 | 本机 Windows `cargo test --workspace` = **516 passed**（2026-12-06 v1.2.0 全审计修复后复测，Rust 1.99.0 / GNU host）；proptest 仅非 Windows |
 | 命令面 | 24 个顶层命令名（子命令合计 50+；旧文档的 45/52 是含二级动作的口径） |
 | 许可 | GPL-3.0；模块 zip **不含 APK** |
 
@@ -39,6 +39,13 @@
 ## 1. 快速开始
 
 ### 1.1 环境（本机 Windows，一次性）
+
+本机工具链**全部装在 `D:\AITools`**（不落 `%USERPROFILE%\.cargo` / `%USERPROFILE%\.rustup`）：
+`D:\AITools\cargo\bin`（rustup/rustc/cargo）、`D:\AITools\rustup`（1.99.0 工具链）、
+`D:\AITools\android-sdk\ndk\29.0.14206865`（NDK r29）、`D:\AITools\node`（Node 24 LTS）。
+`D:\Android\android-ndk-r29` 是指向 NDK r29 的 **junction**，专门喂给
+`native/.cargo/config.toml` 里硬编码的 linker 路径（2026-12-06 A 批后 `cargo fmt --all --check`、
+`cargo clippy`、`cargo test --workspace` 均通过，516 passed；同日 `xtask pack` 产出 1.17 MB 二进制且 LOAD 段对齐 0x4000）。
 
 ```powershell
 # 1) rustup 默认 host 必须是 GNU；1.99.0 是钉死版本
@@ -53,14 +60,18 @@ rustup target add aarch64-linux-android --toolchain 1.99.0
 ### 1.2 每个新 shell 的 PATH
 
 ```powershell
-$env:Path = "$env:USERPROFILE\.cargo\bin;$env:Path"
-$env:Path = "D:\Android\android-ndk-r29\toolchains\llvm\prebuilt\windows-x86_64\bin;$env:Path"
-$env:Path = "$env:USERPROFILE\.rustup\toolchains\1.99.0-x86_64-pc-windows-gnu\lib\rustlib\x86_64-pc-windows-gnu\bin\self-contained;$env:Path"
+# 本机唯一推荐写法：一条注入全部工具（cargo/NDK/Node/JDK/python…）+ 变量
+. D:\AITools\env.ps1
 ```
+
+用户级 PATH 与环境变量（`RUSTUP_HOME` `CARGO_HOME` `ANDROID_NDK_HOME`）已持久化，
+新开的终端/重启后的 DSH 直接可用；只有**当前已运行的旧进程**才需要上面那一条。
 
 > ⚠️ `cargo` 不在默认 PATH；bash 里直接 `cargo` 会 command not found。
 > ⚠️ 仓库根**没有 `Cargo.toml`**：`cargo xtask` 靠根 `.cargo/config.toml` 的 alias；
 > `cargo test` / `cargo fmt` 必须 `cd native`。
+> ⚠️ 别照抄 `$env:USERPROFILE\.cargo\bin`：本机该目录不存在（2026-12-06 核实），
+> rustup 装在 `D:\AITools`。
 
 ### 1.3 三条命令
 
@@ -82,8 +93,8 @@ cargo xtask pack
 产物：
 
 ```text
-native/target/aarch64-linux-android/release/hyperpower   ~1.10 MB
-dist/HyperPower-v<ver>.zip                        ~0.74 MB
+native/target/aarch64-linux-android/release/hyperpower   ~1.13 MB（1154 KB，2026-12-06 实测）
+dist/HyperPower-v<ver>.zip                        ~0.76 MB（779 KB，2026-12-06 实测）
 ```
 
 ### 1.4 没有真机时能验证什么
@@ -159,6 +170,7 @@ HyperPower/
 - **worker 是唯一常规 sysfs 写者**；supervisor 只在崩溃/卡死路径写固定安全值；
 - ctl / WebUI / APP **从不直接写节点**，只经 UDS 提交意图；
 - 检测的档位写探是**受控例外**，必须用户勾选 + 充电中 + 完整模式；
+- `test node-rw` 是独立受控例外：必须 `--confirm`、已检测且 `probe_meta.method=full`、实时状态精确为 `Charging`；只写入刚读到的原档位值，读取失败时零写入；
 - 新增"写节点"的功能，先问：它能不能变成一个 addon / 命令？
 
 ### R2 未检测 ⇒ 零控制
@@ -241,11 +253,16 @@ HyperPower/
 
 | 操作 | 语义 | 行为 |
 |---|---|---|
-| `limit off` | 停止干预 | 小米侧对上限节点零写入（仅还原 `fake_soc` 显示）；标准侧再把模块开过的 `en` 写回 0 |
+| `limit off` | 停止干预 | **撤销本模块写过的上限**：驱动生效值仍等于我们写的值时写回 100%（`0x640011`）；已被别人改成别的值就零写入，不覆盖对方；标准侧再把模块开过的 `en` 写回 0；始终还原 `fake_soc` 显示 |
 | 卸载 | 从未介入 | 必须把上限写回 100%（`0x640011`），否则用户被卡在 80% |
 | `mode official` | 交回官方 | 写**一次**释放（不是零写入） |
 | `observe_only` | 只观测 | 真正不写 |
 | 未检测 | 门禁 0 | 不写、也不释放 |
+
+> 🔴 **2026-12-06 修正**：原表格写「`limit off` 时小米侧零写入」—— 那是错的。
+> `smart_chg` 的控制字是**驱动持久状态**，零写入等于"什么都不撤销"：真机实测关闭上限后
+> `soc_limit` 仍读 90，`current_now=3 mA`、功率 `0.02 W`，充到 90% 就停，界面却显示"未启用"。
+> 现改为**有条件撤销**，判据见 `SocLimit::undo_own_ceiling`（D-048）。
 
 ### R13 `sepolicy.rule` 改完必须重启
 
@@ -255,8 +272,8 @@ KernelSU 只在开机 `post-fs-data` 应用它；模块更新不会热加载。
 
 ### R14 构建顺序：webui → pack
 
-`pack` 只复制 `module/src/**`，**不构建、不校验 webroot**。
-`module/src/webroot/` 被 gitignore。新克隆直接 `pack` 会打出**没有 WebUI 的 zip 且全绿**。
+`pack` 只复制 `module/src/**`，**不构建 webroot，但会校验它**（index + script + assets + 两条 KernelSU 样式表；缺一样就失败）。
+`module/src/webroot/` 被 gitignore。新克隆漏跑 `webui` 时 `pack` 会硬失败（2026-12-06 起）。
 
 ### R15 WebUI 的构建门禁不能删
 
@@ -465,7 +482,7 @@ $BIN/ctl status
 | WebUI | `cargo xtask webui` 或 `cd webui && npm run build` | 类型 + 3 个自检 + 7 道源/产物门禁 |
 
 > 2026-11-20 起 `cargo xtask check` **与 CI 口径一致**：Windows 上也跑
-> `cargo test --workspace`（实测 **477 项**，含 cli/addons）。旧版"只测 core+ipc"已废弃
+> `cargo test --workspace`（实测 **516 项**，v1.2.0 全审计修复后复测，含 cli/addons）。旧版"只测 core+ipc"已废弃
 > —— 那种窄口径正是"本地绿、CI 红"的来源。
 
 ### 5.2 完成定义（DoD）

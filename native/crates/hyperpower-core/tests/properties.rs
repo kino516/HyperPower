@@ -100,16 +100,14 @@ fn arb_state() -> impl Strategy<Value = State> {
         0u32..1000u32,
         any::<bool>(),
     )
-        .prop_map(
-            |(gear, curr_ua, peak_c, over_temp_ticks, tightening)| State {
-                gear,
-                curr_ua,
-                peak_c,
-                over_temp_ticks,
-                tightening,
-                ..State::default()
-            },
-        )
+        .prop_map(|(gear, curr_ua, peak_c, over_temp_s, tightening)| State {
+            gear,
+            curr_ua,
+            peak_c,
+            over_temp_s,
+            tightening,
+            ..State::default()
+        })
 }
 
 /// 全局不变量：**要写就在档案边界内，不写就原样回显**

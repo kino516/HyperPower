@@ -37,8 +37,8 @@
 //! 2. 设 100 时系统电量已经是 100 ⇒ 驱动直接判定到点，不充；
 //! 3. 关掉上限（`en=0`）后驱动不再执行阈值 ⇒ 恢复充电，图标也回到 100。
 //!
-//! ⇒ 标准接口下**禁止**改写系统显示；目标 100% 也**不能写 100**，
-//!    而是释放使能位（见 [`SocLimit::is_unlimited_target`]）。
+//! ⇒ 标准接口下**禁止**改写系统显示。目标 100% 时不新增限制；若有本模块
+//!    留下且仍归本模块所有的阈值，先按所有权写回 100 并验证，再归还本模块打开的 en。
 
 pub mod config;
 pub mod logic;
@@ -79,16 +79,12 @@ pub const SMART_CHG_CANDIDATES: &[&str] = &[
     // 语义是纯百分比（用户实测读值为 80，即目标 80%），写在 `usb/device` 下。
     //
     // ⚠️ 与标准 `charge_control_end_threshold` 的**关键差异**：本节点没有
-    //    `charge_control_en` 那类使能位。percent 方言的"停用/卸载"路径只写
-    //    使能位回到 0（见 `tick` 的 `!enabled` 分支与 `release`），对本节点
-    //    ⇒ **零写入**，上次写的目标值可能留在驱动里（R12「关闭 ≠ 卸载」）。
+    //    `charge_control_en` 那类使能位。关闭/卸载时只在持久状态记录了本模块
+    //    写入值且当前回读仍相同时，才写回 100 并验证；被系统改写则保留系统值。
     //
-    // 🔴 待真机确认（2026-11-20，无机器）：
-    //    ① `ctl limit off` / 卸载后本节点是否残留？（残留则需在 `release`
-    //       里还原"探测时读到的原值"，不要猜 100）
-    //    ② 写入是否**真的改变充电行为**？若像 `qcom-battery/smart_chg` 那样
-    //       "能写但不生效"，probe 会谎报 supported，3 次后熔断。
-    //    两条都确认前，不要把这套逻辑当"已验证"写进文档。
+    // 🔴 待真机确认（2026-11-20，无机器）：写入/还原是否**真的改变充电行为**？
+    //    若像 `qcom-battery/smart_chg` 那样"能写但不生效"，probe 会谎报 supported，
+    //    3 次后熔断。假节点只能验证协议逻辑，不能替代驱动真机验证。
     "/sys/class/power_supply/usb/device/sc_tuisoc",
 ];
 
@@ -217,6 +213,40 @@ impl Dialect {
     }
 }
 
+/// 严格解析标准 `charge_control_en`；读到未知内容时 fail closed。
+fn parse_enable(raw: &str) -> Result<bool, String> {
+    match raw.trim() {
+        "0" => Ok(false),
+        "1" => Ok(true),
+        value => Err(format!("使能位应为 0 或 1，实际为 {value:?}")),
+    }
+}
+
+/// 关闭并验证标准百分比方言的使能位。
+fn write_enable_off(io: &mut dyn AddonIo, path: &str) -> Result<(), String> {
+    io.write(path, "0")
+        .map_err(|error| format!("写入 {path}=0 失败：{error}"))?;
+    let raw = io
+        .read(path)
+        .map_err(|error| format!("写入 {path}=0 后回读失败：{error}"))?;
+    if parse_enable(&raw)? {
+        return Err(format!("写入 {path}=0 后仍回读为 1"));
+    }
+    Ok(())
+}
+
+/// 读取当前使能位，按需关闭并回读验证；返回本次是否写过节点。
+fn ensure_enable_off(io: &mut dyn AddonIo, path: &str) -> Result<bool, String> {
+    let raw = io
+        .read(path)
+        .map_err(|error| format!("读取使能位 {path} 失败：{error}"))?;
+    if !parse_enable(&raw)? {
+        return Ok(false);
+    }
+    write_enable_off(io, path)?;
+    Ok(true)
+}
+
 /// **使用前提**文案（界面与 `limit show` 共用同一份）
 ///
 /// 用户明确要求（2026-10-16）：「加上提示：此模块需打开电池健康保护功能」。
@@ -322,6 +352,13 @@ fn read_node_for(ctrl: &str, dialect: Dialect) -> String {
         Some(idx) => format!("{}/soc_limit", &ctrl[..idx]),
         None => "soc_limit".to_string(),
     }
+}
+
+/// 撤销上限的结果。写入后回读失败时仍标记 `wrote=true`，同时把错误交给 runner 熔断计数。
+#[derive(Debug, Default)]
+struct UndoCeilingOutcome {
+    wrote: bool,
+    error: Option<String>,
 }
 
 /// 充电上限功能
@@ -742,7 +779,13 @@ impl SocLimit {
     /// `capacity` 封顶 100。若系统电量已满、`rsoc` 仍低于目标（电量计
     /// 校准偏差），目标**到不了**：置 `follow_unreachable` 并释放 `en`，
     /// 不再空转。
-    fn tick_follow(&mut self, io: &mut dyn AddonIo, target: u8, interval: u32) -> TickOutcome {
+    fn tick_follow(
+        &mut self,
+        io: &mut dyn AddonIo,
+        target: u8,
+        interval: u32,
+        now_s: i64,
+    ) -> TickOutcome {
         let (Some(cap_path), Some(rsoc_path), Some(en_path), Some(ctrl), Some(fake_path)) = (
             self.node_soc.clone(),
             self.node_rsoc.clone(),
@@ -792,18 +835,43 @@ impl SocLimit {
         self.follow_threshold = Some(threshold);
         self.last_target = Some(target);
 
-        let en_on = io
-            .read(&en_path)
-            .ok()
-            .map(|v| v.trim() != "0")
-            .unwrap_or(false);
-        let status = self
-            .node_status
-            .clone()
-            .and_then(|p| io.read(&p).ok())
-            .map(|s| s.trim().to_string())
-            .unwrap_or_default();
-        let stopped = matches!(status.as_str(), "Full" | "Not charging");
+        let en_on = match io.read(&en_path) {
+            Ok(raw) => match parse_enable(&raw) {
+                Ok(value) => value,
+                Err(error) => return TickOutcome::failed(AddonError::bad_cond(error), interval),
+            },
+            Err(error) => {
+                return TickOutcome::failed(
+                    AddonError::bad_cond(format!("读取使能位 {en_path} 失败：{error}")),
+                    interval,
+                );
+            }
+        };
+        let Some(status_path) = self.node_status.clone() else {
+            return TickOutcome::failed(
+                AddonError::node_missing("跟随 SOC 缺少电池状态节点"),
+                interval,
+            );
+        };
+        let status = match io.read(&status_path) {
+            Ok(value) => value.trim().to_string(),
+            Err(error) => {
+                return TickOutcome::failed(
+                    AddonError::bad_cond(format!("读取电池状态 {status_path} 失败：{error}")),
+                    interval,
+                );
+            }
+        };
+        let stopped = match status.as_str() {
+            "Full" | "Not charging" => true,
+            "Charging" | "Discharging" | "Unknown" => false,
+            value => {
+                return TickOutcome::failed(
+                    AddonError::bad_cond(format!("无法识别电池状态：{value:?}")),
+                    interval,
+                );
+            }
+        };
         let need_charge = rsoc < target;
         let below_hyst = rsoc.saturating_add(config::FOLLOW_HYSTERESIS) < target;
 
@@ -813,7 +881,12 @@ impl SocLimit {
             self.follow_unreachable = true;
             self.follow_resume = false;
             if en_on {
-                let _ = io.write(&en_path, "0");
+                if let Err(error) = write_enable_off(io, &en_path) {
+                    return TickOutcome::failed(
+                        AddonError::bad_cond(format!("不可达时关闭使能位失败：{error}")),
+                        interval,
+                    );
+                }
                 self.enable_engaged = false;
                 self.last_written = None;
                 return TickOutcome::wrote(interval);
@@ -824,7 +897,13 @@ impl SocLimit {
         self.follow_unreachable = false;
 
         // ② 已停、en 还开着、rsoc 已低于「目标 - 回差」：释放一拍恢复充电
-        if need_charge && stopped && en_on && below_hyst && io.write(&en_path, "0").is_ok() {
+        if need_charge && stopped && en_on && below_hyst {
+            if let Err(error) = write_enable_off(io, &en_path) {
+                return TickOutcome::failed(
+                    AddonError::bad_cond(format!("跟随 SOC 恢复充电时关闭使能位失败：{error}")),
+                    interval,
+                );
+            }
             self.enable_engaged = false;
             self.follow_resume = true;
             self.last_written = None;
@@ -848,13 +927,32 @@ impl SocLimit {
         let mut wrote = false;
         let en_was_off = !en_on;
         if en_was_off {
-            if let Err(e) = io.write(&en_path, "1") {
+            if let Err(error) = io.write(&en_path, "1") {
                 return TickOutcome::failed(
-                    AddonError::bad_cond(format!("打开 {en_path} 失败：{e}")),
+                    AddonError::bad_cond(format!("打开 {en_path} 失败：{error}")),
                     interval,
                 );
             }
             self.enable_engaged = true;
+            self.state.owns_enable = true;
+            self.state_dirty = true;
+            self.state_force_save = true;
+            self.persist_state(io, now_s);
+            let enabled = match io.read(&en_path).and_then(|raw| parse_enable(&raw)) {
+                Ok(value) => value,
+                Err(error) => {
+                    return TickOutcome::failed(
+                        AddonError::bad_cond(format!("打开 {en_path} 后回读失败：{error}")),
+                        interval,
+                    );
+                }
+            };
+            if !enabled {
+                return TickOutcome::failed(
+                    AddonError::bad_cond(format!("打开 {en_path} 后仍回读为 0")),
+                    interval,
+                );
+            }
             self.follow_resume = false;
             wrote = true;
         }
@@ -867,6 +965,7 @@ impl SocLimit {
             }
             self.last_written = Some(threshold);
             self.write_count = self.write_count.saturating_add(1);
+            self.note_applied(threshold);
             wrote = true;
         }
         let seen = io.read(&ctrl).ok().and_then(|r| logic::parse_active(&r));
@@ -993,17 +1092,7 @@ impl SocLimit {
     /// 坏文件 / 缺文件一律退回默认值：最多从头计数，
     /// **绝不能**因为状态坏了而让充电上限失效。
     fn ensure_state(&mut self, io: &mut dyn AddonIo, now_s: i64) {
-        if self.state_loaded {
-            return;
-        }
-        self.state_loaded = true;
-
-        if let Some(raw) = io.load_state(config::STATE_ID) {
-            match serde_json::from_str::<FullChargeState>(&raw) {
-                Ok(s) => self.state = s,
-                Err(e) => log::warn!("[soc_limit] 满充状态文件损坏，已重置：{e}"),
-            }
-        }
+        self.load_persisted_state(io);
 
         // 周计时的起点：从未显式记录过就取"现在"
         if self.state.enabled_since_s <= 0 {
@@ -1019,6 +1108,20 @@ impl SocLimit {
         // 上次进程退出时正在满充 ⇒ 继续完成它（不许悄悄吞掉）
         if self.state.pending {
             self.state_dirty = true;
+        }
+    }
+
+    /// 加载持久状态，但不改时间戳；worker 的 release 没有 now_s。
+    fn load_persisted_state(&mut self, io: &mut dyn AddonIo) {
+        if self.state_loaded {
+            return;
+        }
+        self.state_loaded = true;
+        if let Some(raw) = io.load_state(config::STATE_ID) {
+            match serde_json::from_str::<FullChargeState>(&raw) {
+                Ok(state) => self.state = state,
+                Err(error) => log::warn!("[soc_limit] 满充状态文件损坏，已重置：{error}"),
+            }
         }
     }
 
@@ -1189,7 +1292,10 @@ impl SocLimit {
     /// ⚠️ 落盘失败**不是**功能错误：最多丢一点进度，绝不能让
     ///    充电上限因此熔断。只记一条 warn（不刷屏）。
     fn persist_state(&mut self, io: &mut dyn AddonIo, now_s: i64) {
-        if !self.config.enabled || !self.state_loaded || !self.state_dirty {
+        // ⚠️ 不按 `config.enabled` 拦截（2026-12-06）：关闭功能时要落盘
+        //    「已撤销驱动上限」这件事。漏了这一条，下次 worker 启动仍会
+        //    以为驱动里是我们的值，对着一个已被接管的节点再写一次。
+        if !self.state_loaded || !self.state_dirty {
             return;
         }
         let due = now_s.saturating_sub(self.state.saved_at_s) >= config::STATE_SAVE_MIN_GAP_S;
@@ -1216,6 +1322,237 @@ impl SocLimit {
                     self.state_save_warned = true;
                 }
             }
+        }
+    }
+
+    /// worker release 没有 now_s 参数；关键所有权变化仍立即保存。
+    fn persist_state_after_release(&mut self, io: &mut dyn AddonIo) {
+        if self.state_dirty {
+            self.state_force_save = true;
+            let now_s = self.state.saved_at_s;
+            self.persist_state(io, now_s);
+        }
+    }
+
+    /// 记录本模块最后写入的驱动上限，供关闭功能时按所有权撤销。
+    /// 只在值变化时置脏，避免每拍都触发一次落盘。
+    fn note_applied(&mut self, target: u8) {
+        if self.state.applied_soc == Some(target) {
+            return;
+        }
+        self.state.applied_soc = Some(target);
+        self.state_dirty = true;
+        self.state_force_save = true;
+    }
+
+    /// 撤销**本模块写进驱动**的上限。
+    ///
+    /// 小米控制字和标准百分比阈值都可能在关闭后继续生效。只有状态里记着
+    /// 本模块写过的值，且当前生效值仍与该值相同时才写回 100；若已被系统
+    /// 或其他程序接管，只清除所有权标记，不覆盖对方设置。
+    ///
+    /// 读失败、格式未知、写失败或写后仍读到原限制都会保留标记；发生 I/O
+    /// 错误时返回错误给 runner，连续失败达到阈值后可触发熔断并留事件。
+    fn undo_own_ceiling(&mut self, io: &mut dyn AddonIo) -> UndoCeilingOutcome {
+        let Some(ours) = self.state.applied_soc else {
+            return UndoCeilingOutcome::default();
+        };
+        let (Some(ctrl), Some(read)) = (self.node_ctrl.clone(), self.node_read.clone()) else {
+            return UndoCeilingOutcome {
+                wrote: false,
+                error: Some("撤销驱动上限时缺少控制节点或回读节点".to_string()),
+            };
+        };
+
+        let actual = match io.read(&read) {
+            Ok(raw) => match logic::parse_active(&raw) {
+                Some(value) => value,
+                None => {
+                    let error = format!("驱动上限回读无法解析：{raw:?}");
+                    log::warn!("[soc_limit] 功能已关闭，{error}；保留撤销标记并重试");
+                    return UndoCeilingOutcome {
+                        wrote: false,
+                        error: Some(error),
+                    };
+                }
+            },
+            Err(error) => {
+                log::warn!("[soc_limit] 功能已关闭，但读取驱动上限失败（下拍重试）：{error}");
+                return UndoCeilingOutcome {
+                    wrote: false,
+                    error: Some(format!("读取驱动上限失败：{error}")),
+                };
+            }
+        };
+        if actual != ours {
+            self.state.applied_soc = None;
+            self.state.owns_enable = false;
+            self.state_dirty = true;
+            self.state_force_save = true;
+            log::info!(
+                "[soc_limit] 功能已关闭；驱动上限已是 {actual}%（本模块写过 {ours}%），不再插手"
+            );
+            return UndoCeilingOutcome::default();
+        }
+        if ours == config::FULL_SOC {
+            self.state.applied_soc = None;
+            self.state_dirty = true;
+            self.state_force_save = true;
+            return UndoCeilingOutcome::default();
+        }
+
+        let value = match self.dialect {
+            Dialect::ControlWord => logic::format_word(logic::encode(config::FULL_SOC)),
+            Dialect::Percent => config::FULL_SOC.to_string(),
+        };
+        if let Err(error) = io.write(&ctrl, &value) {
+            log::warn!("[soc_limit] 撤销驱动上限写入 {value} 失败（下拍重试）：{error}");
+            return UndoCeilingOutcome {
+                wrote: false,
+                error: Some(format!("写回驱动上限失败：{error}")),
+            };
+        }
+
+        match io.read(&read) {
+            Ok(raw) => {
+                match logic::parse_active(&raw) {
+                    Some(value) if value != ours => {
+                        self.state.applied_soc = None;
+                        if value != config::FULL_SOC {
+                            self.state.owns_enable = false;
+                        }
+                        self.state_dirty = true;
+                        self.state_force_save = true;
+                        log::info!("[soc_limit] 撤销上限 {ours}% 后回读为 {value}%（已不再是本模块的限制）");
+                        UndoCeilingOutcome {
+                            wrote: true,
+                            error: None,
+                        }
+                    }
+                    Some(value) => {
+                        let error = format!("撤销写入后仍回读本模块限制 {value}%");
+                        log::warn!("[soc_limit] {error}；保留标记并重试");
+                        UndoCeilingOutcome {
+                            wrote: true,
+                            error: Some(error),
+                        }
+                    }
+                    None => {
+                        let error = format!("撤销写入后回读无法解析：{raw:?}");
+                        log::warn!("[soc_limit] {error}；保留标记并重试");
+                        UndoCeilingOutcome {
+                            wrote: true,
+                            error: Some(error),
+                        }
+                    }
+                }
+            }
+            Err(error) => {
+                log::warn!("[soc_limit] 撤销写入后回读失败，保留标记并重试：{error}");
+                UndoCeilingOutcome {
+                    wrote: true,
+                    error: Some(format!("撤销写入后回读失败：{error}")),
+                }
+            }
+        }
+    }
+
+    /// 按所有权撤销标准百分比阈值及本模块打开的 en。
+    fn close_percent_limit(&mut self, io: &mut dyn AddonIo) -> UndoCeilingOutcome {
+        if self.state.applied_soc.is_none() && !self.state.owns_enable {
+            return UndoCeilingOutcome::default();
+        }
+
+        let mut wrote = false;
+        let mut failures = Vec::new();
+        let enable_path = self.node_enable.clone();
+        let mut enabled = None;
+        if let Some(en) = enable_path.as_deref() {
+            let raw = match io.read(en) {
+                Ok(raw) => raw,
+                Err(error) => {
+                    return UndoCeilingOutcome {
+                        wrote: false,
+                        error: Some(format!("读取使能位 {en} 失败：{error}")),
+                    };
+                }
+            };
+            enabled = match parse_enable(&raw) {
+                Ok(value) => Some(value),
+                Err(error) => {
+                    return UndoCeilingOutcome {
+                        wrote: false,
+                        error: Some(error),
+                    };
+                }
+            };
+            self.enable_engaged = enabled == Some(true);
+        }
+
+        if self.state.applied_soc.is_some() && enabled == Some(false) {
+            if !self.state.owns_enable {
+                return UndoCeilingOutcome {
+                    wrote: false,
+                    error: Some("使能位为 0 且非本模块所有，无法验证百分比上限撤销".to_string()),
+                };
+            }
+            let Some(en) = enable_path.as_deref() else {
+                return UndoCeilingOutcome {
+                    wrote: false,
+                    error: Some("百分比方言使能位状态缺少对应节点".to_string()),
+                };
+            };
+            if let Err(error) = io.write(en, "1") {
+                return UndoCeilingOutcome {
+                    wrote: false,
+                    error: Some(format!("临时打开本模块所有的使能位 {en} 失败：{error}")),
+                };
+            }
+            wrote = true;
+            enabled = match io.read(en).and_then(|raw| parse_enable(&raw)) {
+                Ok(value) => Some(value),
+                Err(error) => {
+                    failures.push(format!("临时打开使能位 {en} 后回读失败：{error}"));
+                    None
+                }
+            };
+            self.enable_engaged = enabled == Some(true);
+        }
+
+        if self.state.applied_soc.is_some() && (enable_path.is_none() || enabled == Some(true)) {
+            let undo = self.undo_own_ceiling(io);
+            wrote |= undo.wrote;
+            if let Some(error) = undo.error {
+                failures.push(error);
+            }
+        } else if self.state.applied_soc.is_some() && failures.is_empty() {
+            failures.push("使能位未确认开启，保留百分比上限所有权并重试".to_string());
+        }
+
+        // 即使撤销写/回读暂时失败，也归还本模块打开的 en；保留 owns_enable
+        // 和 applied_soc 供下一拍/下次启动重试。若系统已接管阈值，undo 会清掉 owns_enable。
+        if self.state.owns_enable {
+            if let Some(en) = enable_path.as_deref() {
+                match ensure_enable_off(io, en) {
+                    Ok(did_write) => {
+                        wrote |= did_write;
+                        self.enable_engaged = false;
+                        if self.state.applied_soc.is_none() {
+                            self.state.owns_enable = false;
+                            self.state_dirty = true;
+                            self.state_force_save = true;
+                        }
+                    }
+                    Err(error) => failures.push(error),
+                }
+            } else {
+                failures.push("使能位节点丢失，无法归还本模块打开的 en".to_string());
+            }
+        }
+
+        UndoCeilingOutcome {
+            wrote,
+            error: (!failures.is_empty()).then(|| failures.join("；")),
         }
     }
 }
@@ -1421,6 +1758,13 @@ impl Addon for SocLimit {
     }
 
     fn tick(&mut self, io: &mut dyn AddonIo, now_s: i64) -> TickOutcome {
+        // ⓪ 先加载跨重启状态
+        //
+        // ⚠️ 必须排在 ①「未启用」分支**之前**（2026-12-06）：关闭功能时要靠
+        //    `state.applied_soc` 判断驱动里的上限是不是我们写的，而它是
+        //    随状态文件落盘的 —— 内存里的 `last_written` 在 worker 重启后
+        //    就没了，撑不起这个判断。
+        self.ensure_state(io, now_s);
         // 上一拍累计的进度在这里节流落盘（触发/完成当拍会再写一次，见 ②）
         self.persist_state(io, now_s);
 
@@ -1432,42 +1776,49 @@ impl Addon for SocLimit {
         //    关掉后不还原，电池图标就会一直显示假电量。
         if !self.config.enabled {
             self.restore_display(io);
-            // 🔴 还要把**我们开过的使能位**关回去（2026-11-01 K70 Pro 真机实测）
+            // ①-0 🔴 **撤销本模块写进驱动的上限**（2026-12-06 真机事故）
             //
-            // # 原来的 bug
+            // # 事故现场
             //
-            // `release()` 里有「开过 en 就关回 0」的逻辑，但**这条分支
-            // 根本不调 release()** —— 它直接 `idle` 返回。于是：
+            // 用户关闭充电上限后，驱动 `soc_limit` 仍读 90 —— 因为小米
+            // `smart_chg` 是**持久**的驱动状态，而关闭功能走的是"零写入"。
+            // 实测：`current_now=3 mA`、功率 `0.02 W`、充满卡在 90%。
             //
-            // | 操作 | `charge_control_en` |
-            // |---|---|
-            // | 启用上限（写了 85） | 1（我们开的） |
-            // | `ctl limit off` | **仍是 1** ❌ |
-            // | 卸载（走 `release_all`） | 0 ✓ |
+            // # 为什么不能无脑写 100
             //
-            // 即「关闭功能」不还原使能位，只有「卸载」才还原。而 `en=1`
-            // 时驱动会**继续执行**我们上次写的阈值 —— 用户以为关掉了，
-            // 实际充到 85 就停。这违反 R12「关闭 ≠ 卸载」。
-            //
-            // 判据用**节点真实值**而不是 `enable_engaged`：worker 重启后
-            // 内存标记是 false，但节点可能仍是上次的 1（见 ①-1 的说明）。
-            let mut wrote = false;
-            if let Some(en) = self.node_enable.clone() {
-                let engaged = io.read(&en).ok().map(|v| v.trim() != "0").unwrap_or(false);
-                if engaged && io.write(&en, "0").is_ok() {
-                    wrote = true;
-                    log::info!("[soc_limit] 功能已关闭，使能位 {en} 已写回 0");
-                }
+            // 系统自带的智能断充（默认 80%）也写同一个节点。只有确认
+            // 驱动里的值**仍是本模块写的那个**才撤销，否则会覆盖系统设置。
+            let (wrote, failures) = if self.dialect == Dialect::Percent {
+                let outcome = self.close_percent_limit(io);
+                let failures: Vec<String> = outcome.error.into_iter().collect();
+                (outcome.wrote, failures)
+            } else {
+                let outcome = self.undo_own_ceiling(io);
+                let failures: Vec<String> = outcome.error.into_iter().collect();
+                (outcome.wrote, failures)
+            };
+
+            if failures.is_empty() {
+                self.last_written = None;
             }
-            self.enable_engaged = false;
-            self.last_written = None;
             self.follow_resume = false;
             self.follow_threshold = None;
             self.follow_unreachable = false;
-            return if wrote {
-                TickOutcome::wrote(interval)
-            } else {
-                TickOutcome::idle(interval)
+            // 撤销/放弃的标记必须落盘：否则下次 worker 启动仍以为
+            // 驱动里是"我们的值"，会对一个已经被接管的节点再写一次。
+            self.persist_state(io, now_s);
+            if failures.is_empty() {
+                return if wrote {
+                    TickOutcome::wrote(interval)
+                } else {
+                    TickOutcome::idle(interval)
+                };
+            }
+            return TickOutcome {
+                wrote,
+                changed: wrote,
+                error: Some(AddonError::bad_cond(failures.join("；"))),
+                next_interval_s: interval,
             };
         }
 
@@ -1491,11 +1842,11 @@ impl Addon for SocLimit {
             self.restore_display(io);
         }
 
-        // ①-0b 定期满充：加载跨重启状态（每个进程只加载一次）
+        // ①-0b 定期满充：状态已在 ⓪ 加载（每个进程只加载一次）
         //
-        // ⚠️ 必须在下面的"是否插电"判断之前：拔电时也要能读到
+        // ⚠️ 加载点必须在"是否插电"判断之前：拔电时也要能读到
         //    `pending`（界面显示"正在满充"），只是不累计。
-        self.ensure_state(io, now_s);
+        //    2026-12-06 起提前到 `tick` 开头，关闭功能的分支也要用。
 
         // ①-1 🔴 **从节点回读使能位真实状态**（2026-10-20 真机反馈）
         //
@@ -1514,9 +1865,21 @@ impl Addon for SocLimit {
         //
         // ⇒ 每拍读一次真实值即可对齐。代价：一次只读 sysfs（15~60 秒一拍）。
         if let Some(en) = self.node_enable.clone() {
-            if let Ok(v) = io.read(&en) {
-                self.enable_engaged = v.trim() != "0";
-            }
+            let enabled = match io.read(&en) {
+                Ok(raw) => match parse_enable(&raw) {
+                    Ok(value) => value,
+                    Err(error) => {
+                        return TickOutcome::failed(AddonError::bad_cond(error), interval)
+                    }
+                },
+                Err(error) => {
+                    return TickOutcome::failed(
+                        AddonError::bad_cond(format!("读取使能位 {en} 失败：{error}")),
+                        interval,
+                    );
+                }
+            };
+            self.enable_engaged = enabled;
         }
 
         // ①-2 🔋 定期满充的采样 / 触发 / 完成（每拍一次，含拔电时）
@@ -1601,23 +1964,31 @@ impl Addon for SocLimit {
         if self.is_unlimited_target(target) {
             self.last_target = Some(target);
             self.last_written = None;
-            let mut wrote = false;
-            if let Some(en) = self.node_enable.clone() {
-                let en_on = io.read(&en).ok().map(|v| v.trim() != "0").unwrap_or(false);
-                if en_on && io.write(&en, "0").is_ok() {
-                    wrote = true;
-                    log::info!("[soc_limit] 上限 {target}% 视为不限，已释放使能位 {en}");
-                }
+            let outcome = if self.dialect == Dialect::Percent {
+                self.close_percent_limit(io)
+            } else {
+                UndoCeilingOutcome::default()
+            };
+            if let Some(error) = outcome.error {
+                return TickOutcome {
+                    wrote: outcome.wrote,
+                    changed: outcome.wrote,
+                    error: Some(AddonError::bad_cond(error)),
+                    next_interval_s: interval,
+                };
             }
-            self.enable_engaged = false;
-            // 读一次生效值供界面诊断（此时它可能是上一次的上限值）
+            self.persist_state(io, now_s);
+            // 读一次生效值供界面诊断（此时它可能是上一次的上限值）。
             if let Some(read) = self.node_read.clone() {
-                self.last_seen = io
-                    .read(&read)
-                    .ok()
-                    .and_then(|raw| logic::parse_active(&raw));
+                self.last_seen = match io.read(&read) {
+                    Ok(raw) => logic::parse_active(&raw),
+                    Err(error) => {
+                        log::warn!("[soc_limit] 目标不限，但读取生效值 {read} 失败：{error}");
+                        None
+                    }
+                };
             }
-            return if wrote {
+            return if outcome.wrote {
                 TickOutcome::wrote(interval)
             } else {
                 TickOutcome::idle(interval)
@@ -1629,7 +2000,10 @@ impl Addon for SocLimit {
         // 只在 `limit.follow_soc` 开启且节点齐全时进入；否则走下面的
         // 「按系统电量」路径，行为与 v1.1.1 一致。
         if self.follow_mode() {
-            return self.tick_follow(io, target, interval);
+            let outcome = self.tick_follow(io, target, interval, now_s);
+            // 跟随模式写的是 capacity 口径阈值，同样要记进状态（关闭时撤销）
+            self.persist_state(io, now_s);
+            return outcome;
         }
 
         // ④ 节点必须已探测到
@@ -1695,9 +2069,20 @@ impl Addon for SocLimit {
         //
         // ⇒ 判据必须带上使能位：`en=0` ⇒ 强制重写（走 ⑦ 重新开 en）。
         let enable_off = match (self.dialect, self.node_enable.as_deref()) {
-            (Dialect::Percent, Some(en)) => {
-                io.read(en).ok().map(|v| v.trim() == "0").unwrap_or(false)
-            }
+            (Dialect::Percent, Some(en)) => match io.read(en) {
+                Ok(raw) => match parse_enable(&raw) {
+                    Ok(enabled) => !enabled,
+                    Err(error) => {
+                        return TickOutcome::failed(AddonError::bad_cond(error), interval)
+                    }
+                },
+                Err(error) => {
+                    return TickOutcome::failed(
+                        AddonError::bad_cond(format!("读取使能位 {en} 失败：{error}")),
+                        interval,
+                    );
+                }
+            },
             _ => false,
         };
 
@@ -1730,22 +2115,41 @@ impl Addon for SocLimit {
         // ⚠️ `enable_engaged` 只是省掉重复写：掉电/系统重置后它会
         //    变回 0，但那时回读校验失败会让本拍重来一次，不会卡死。
         if let (Dialect::Percent, Some(en)) = (self.dialect, self.node_enable.clone()) {
-            if !self.enable_engaged {
-                // 先读一次当前值：已经是 1 就不重复写（写 sysfs 有 I2C 开销）
-                let already = io.read(&en).ok().map(|s| s.trim() != "0").unwrap_or(false);
-                if !already {
-                    if let Err(e) = io.write(&en, "1") {
+            if enable_off {
+                if let Err(error) = io.write(&en, "1") {
+                    return TickOutcome::failed(
+                        AddonError::bad_cond(format!("打开充电控制使能 {en} 失败：{error}")),
+                        interval,
+                    );
+                }
+                // 先持久化 ownership 再回读：若写已生效但回读暂时失败，
+                // shutdown 仍知道这是本模块刚打开的 en。
+                self.state.owns_enable = true;
+                self.state_dirty = true;
+                self.state_force_save = true;
+                self.persist_state(io, now_s);
+                let verified_on = match io.read(&en) {
+                    Ok(raw) => match parse_enable(&raw) {
+                        Ok(enabled) => enabled,
+                        Err(error) => {
+                            return TickOutcome::failed(AddonError::bad_cond(error), interval)
+                        }
+                    },
+                    Err(error) => {
                         return TickOutcome::failed(
-                            AddonError::bad_cond(format!(
-                                "打开充电控制使能 {en} 失败：{e}\
-                                 （该节点必须为 1，否则充电上限写入会被驱动丢弃）"
-                            )),
+                            AddonError::bad_cond(format!("打开使能位 {en} 后回读失败：{error}")),
                             interval,
                         );
                     }
+                };
+                if !verified_on {
+                    return TickOutcome::failed(
+                        AddonError::bad_cond(format!("打开使能位 {en} 后仍回读为 0")),
+                        interval,
+                    );
                 }
-                self.enable_engaged = true;
             }
+            self.enable_engaged = true;
         }
 
         if let Err(e) = io.write(&ctrl, &text) {
@@ -1756,6 +2160,10 @@ impl Addon for SocLimit {
         }
         self.last_written = Some(target);
         self.write_count = self.write_count.saturating_add(1);
+        // 记下来：关闭功能时要据此撤销（2026-12-06）。立即落盘 ——
+        // 若在节流窗口内用户就关了功能并重启 worker，标记不该丢。
+        self.note_applied(target);
+        self.persist_state(io, now_s);
 
         // ⑧ 回读校验（读 soc_limit）：写得下去 ≠ 生效
         let verify = io
@@ -1783,39 +2191,46 @@ impl Addon for SocLimit {
     }
 
     fn release(&mut self, io: &mut dyn AddonIo) -> TickOutcome {
+        // 先加载跨重启的所有权状态：shutdown 可能发生在本进程第一次 tick 之前。
+        if self.dialect == Dialect::Percent {
+            self.load_persisted_state(io);
+        }
         // 先把系统电量显示还原（我们可能改过它）
         self.restore_display(io);
 
-        // ⚠️ 标准百分比方言下，**开过使能位就要关回去**（2026-10-19）
-        //
-        // 小米 `smart_chg` 那套是"零写入"就能停止干预（控制字自带使能位，
-        // 不写就保持原状）。但标准框架的 `charge_control_en` 是**我们主动
-        // 打开的** —— 不关它，用户关掉模块功能后，驱动仍在执行我们上次
-        // 写入的阈值，等于"关了但没关"。
-        //
-        // ⇒ 只有真的开过（`enable_engaged`）才写 0，避免无谓写入。
         let mut wrote = false;
-        if self.enable_engaged {
-            if let Some(en) = self.node_enable.clone() {
-                if io.write(&en, "0").is_ok() {
-                    wrote = true;
-                }
+        let mut failures = Vec::new();
+        if self.dialect == Dialect::Percent {
+            // 百分比阈值必须在 en 有效时写回 100；按持久所有权状态
+            // 临时打开/关闭本模块拥有的 en，不触碰系统原本已打开的 en。
+            let outcome = self.close_percent_limit(io);
+            wrote |= outcome.wrote;
+            if let Some(error) = outcome.error {
+                failures.push(error);
             }
-            self.enable_engaged = false;
         }
 
-        // 其余为决策 B：停止干预 = **零写入**。
-        // 小米那套由系统自带的智能断充（默认 80%）照常工作。
-        self.last_written = None;
+        if failures.is_empty() {
+            self.last_written = None;
+        }
         self.follow_resume = false;
         self.follow_threshold = None;
         self.follow_unreachable = false;
+        self.persist_state_after_release(io);
 
-        if wrote {
-            // 有写入就必须让下一拍尽快确认状态
-            TickOutcome::wrote(IDLE_INTERVAL_S)
+        if failures.is_empty() {
+            if wrote {
+                TickOutcome::wrote(IDLE_INTERVAL_S)
+            } else {
+                TickOutcome::idle(IDLE_INTERVAL_S)
+            }
         } else {
-            TickOutcome::idle(IDLE_INTERVAL_S)
+            TickOutcome {
+                wrote,
+                changed: wrote,
+                error: Some(AddonError::bad_cond(failures.join("；"))),
+                next_interval_s: IDLE_INTERVAL_S,
+            }
         }
     }
 

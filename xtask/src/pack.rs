@@ -52,15 +52,14 @@ pub fn pack(release: bool) -> Result<()> {
         fs::metadata(&bin)?.len() as f64 / 1024.0
     );
 
-    // ---------- 反向断言：不得含 APK ----------
+    // ---------- 反向断言：不得含 APK 或构建 / Git 元数据 ----------
     println!("==> 反向断言");
-    assert_no_apk(&stage)?;
-    // ---------- 正向断言：必须有 WebUI（R14 / H-09）----------
+    assert_no_forbidden_artifacts(&stage)?;
+    // ---------- 正向断言：必须有完整 WebUI（R14 / H-09）----------
     //
-    // `pack` 只**复制** `module/src/**`，从不构建 webroot，也不校验它。
-    // 而 `module/src/webroot/` 是 gitignored —— 新克隆直接 pack 会打出
-    // **没有界面的 zip 且全绿**（R14 记录的事故）。这里把它变成硬失败，
-    // 与 CI 的 zip 断言形成双保险。
+    // `pack` 不构建 WebUI；它只复制 `module/src/**`，随后检查已构建的
+    // webroot 是否含有 index、启动脚本、两条 KernelSU 样式引用和 JS 资源。
+    // `module/src/webroot/` 是 gitignored，漏跑 `webui` 时必须在这里硬失败。
     assert_webroot_present(&stage)?;
 
     // ---------- 16 KB 对齐检查（发布硬门槛）----------
@@ -139,20 +138,23 @@ fn copy_tree(src: &Path, dst: &Path) -> Result<()> {
     Ok(())
 }
 
-/// 正向断言：模块必须包含完整 WebUI（`webroot/index.html` + assets JS）
+/// 正向断言：模块必须包含可启动的 WebUI 入口与资源
 ///
-/// # 为什么要有这条（2026-11-01 审计 H-09 / R14）
-///
-/// `pack` 的设计是「只复制 `module/src/**`」，**不构建、不校验** webroot。
-/// 而 `module/src/webroot/` 被 `.gitignore` 排除 —— 于是：
-///
-/// | 场景 | 旧行为 | 后果 |
-/// |---|---|---|
-/// | 新克隆直接 `pack` | ✅ 全绿 | 打出**没有 WebUI** 的 zip |
-/// | 忘跑 `cargo xtask webui` | ✅ 全绿 | 同上 |
-/// | webroot 只残留一个 index.html | ✅ 全绿 | 界面白屏/资源 404 |
-///
-/// 这些都是「CI 全绿但用户装了空白模块」的事故形态，因此必须硬失败。
+/// `pack` 不构建 webroot；此门禁检查 `cargo xtask webui` 生成的产物，防止
+/// 新克隆漏跑构建、只有空壳 index、资源缺失或 CORS 属性残留。
+fn count_script_tags(html: &str) -> usize {
+    let lower = html.to_ascii_lowercase();
+    lower
+        .match_indices("<script")
+        .filter(|(index, _)| {
+            lower
+                .as_bytes()
+                .get(*index + "<script".len())
+                .is_some_and(|byte| byte.is_ascii_whitespace() || *byte == b'>')
+        })
+        .count()
+}
+
 fn assert_webroot_present(stage: &Path) -> Result<()> {
     let root = stage.join("webroot");
     let index = root.join("index.html");
@@ -180,21 +182,33 @@ fn assert_webroot_present(stage: &Path) -> Result<()> {
         );
     }
 
+    let html = fs::read_to_string(&index)
+        .with_context(|| format!("读取 WebUI 入口失败：{}", index.display()))?;
+    if count_script_tags(&html) == 0 {
+        anyhow::bail!("webroot/index.html 没有 script 标签 —— WebUI 不会启动。");
+    }
+    for stylesheet in ["internal/colors.css", "internal/insets.css"] {
+        if !html.contains(stylesheet) {
+            anyhow::bail!("webroot/index.html 缺少 KernelSU 样式引用：{stylesheet}");
+        }
+    }
+
     // `crossorigin` 会让 KernelSU WebView 因缺 CORS 头而加载失败（真机白屏事故）
-    let html = fs::read_to_string(&index).unwrap_or_default();
-    if html.contains("crossorigin") {
+    if html.to_ascii_lowercase().contains("crossorigin") {
         anyhow::bail!(
             "webroot/index.html 残留 `crossorigin` —— KernelSU WebView 不返回 \
              CORS 头，会导致内容区空白。请检查 WebUI 构建门禁（剥离步骤）。"
         );
     }
 
-    println!("    ✓ webroot 完整（index.html + assets JS，无 crossorigin）");
+    println!(
+        "    ✓ webroot 完整（index.html + script + assets JS + internal CSS，无 crossorigin）"
+    );
     Ok(())
 }
 
-/// 反向断言：模块不得包含任何 APK 或 `app/` 目录（模块/APP 分离）
-fn assert_no_apk(stage: &Path) -> Result<()> {
+/// 反向断言：模块不得包含 APK、APP 目录、构建依赖/产物或 Git 元数据
+fn assert_no_forbidden_artifacts(stage: &Path) -> Result<()> {
     let mut offenders: Vec<String> = Vec::new();
 
     for (rel, is_dir) in fs_walk::list_entries(stage)? {
@@ -209,16 +223,32 @@ fn assert_no_apk(stage: &Path) -> Result<()> {
         if is_dir && name == "app" {
             offenders.push(format!("目录 app/: {}", rel.display()));
         }
+        for component in rel.components() {
+            let component = component.as_os_str().to_string_lossy();
+            let forbidden = if component.eq_ignore_ascii_case("node_modules") {
+                Some("node_modules")
+            } else if component.eq_ignore_ascii_case("target") {
+                Some("target")
+            } else if component.eq_ignore_ascii_case(".git") {
+                Some(".git")
+            } else {
+                None
+            };
+            if let Some(name) = forbidden {
+                offenders.push(format!("禁止内容 {name}: {}", rel.display()));
+                break;
+            }
+        }
     }
 
     if !offenders.is_empty() {
-        for o in &offenders {
-            eprintln!("    ✗ {o}");
+        for offender in &offenders {
+            eprintln!("    ✗ {offender}");
         }
-        anyhow::bail!("模块内出现 APK —— 违反模块/APP 分离约定，打包中止");
+        anyhow::bail!("模块内出现禁止内容（APK / app / node_modules / target / .git），打包中止");
     }
 
-    println!("    ✓ 未含 APK（符合模块/APP 分离约定）");
+    println!("    ✓ 无 APK、app、node_modules、target 或 .git 元数据");
     Ok(())
 }
 
@@ -384,14 +414,20 @@ fn write_checksums(stage: &Path) -> Result<usize> {
 }
 
 /// 打包为 zip（内容位于 zip 根）
+///
+/// ⚠️ **必须显式写 Unix 权限**：zip 默认不给执行位，KernelSU 解包后
+/// `bin/hyperpower` 与 `*.sh` 会变成 0644，表现为「模块装上但开不了机 /
+/// `Permission denied`」。真机与 CI 都踩不到，因为本地测试不解包。
 fn make_zip(stage: &Path, zip_path: &Path) -> Result<()> {
     let file = fs::File::create(zip_path)?;
     let mut zip = zip::ZipWriter::new(file);
-    let options: zip::write::FileOptions<'_, ()> =
-        zip::write::FileOptions::default().compression_method(zip::CompressionMethod::Deflated);
 
     for (rel, is_dir) in fs_walk::list_entries(stage)? {
         let name = rel.to_string_lossy().replace('\\', "/");
+        let mode = zip_unix_mode(&rel, is_dir);
+        let options: zip::write::FileOptions<'_, ()> = zip::write::FileOptions::default()
+            .compression_method(zip::CompressionMethod::Deflated)
+            .unix_permissions(mode);
 
         if is_dir {
             zip.add_directory(format!("{name}/"), options)?;
@@ -404,4 +440,189 @@ fn make_zip(stage: &Path, zip_path: &Path) -> Result<()> {
 
     zip.finish()?;
     Ok(())
+}
+
+/// 打包进 zip 时使用的 Unix 权限位
+///
+/// | 类别 | 权限 | 理由 |
+/// |---|---|---|
+/// | 目录 | 0755 | 需要可进入 |
+/// | `bin/*`、`*.sh` | 0755 | 必须可执行（`ctl`/`daemon`/安装脚本） |
+/// | 其余文件 | 0644 | 数据/静态资源 |
+fn zip_unix_mode(rel: &Path, is_dir: bool) -> u32 {
+    if is_dir {
+        return 0o755;
+    }
+    let in_bin = rel
+        .components()
+        .next()
+        .is_some_and(|c| c.as_os_str() == "bin");
+    let is_shell = rel
+        .extension()
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("sh"));
+    if in_bin || is_shell {
+        0o755
+    } else {
+        0o644
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{assert_no_forbidden_artifacts, assert_webroot_present, count_script_tags};
+    use std::fs;
+    use std::path::{Path, PathBuf};
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    struct TempDir(PathBuf);
+
+    impl TempDir {
+        fn new() -> Self {
+            static NEXT_ID: AtomicU64 = AtomicU64::new(0);
+            let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
+            let path = std::env::temp_dir()
+                .join(format!("hyperpower-pack-test-{}-{id}", std::process::id()));
+            fs::create_dir_all(&path).expect("create temp dir");
+            Self(path)
+        }
+
+        fn path(&self) -> &Path {
+            &self.0
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    const VALID_INDEX: &str = concat!(
+        "<!doctype html><html><head>",
+        "<link rel=\"stylesheet\" href=\"https://mui.kernelsu.org/internal/colors.css\">",
+        "<link rel=\"stylesheet\" href=\"https://mui.kernelsu.org/internal/insets.css\">",
+        "</head><body><script type=\"module\" src=\"./assets/main.js\"></script></body></html>"
+    );
+
+    fn write_webroot(stage: &Path, html: &str) {
+        let assets = stage.join("webroot/assets");
+        fs::create_dir_all(&assets).expect("create assets dir");
+        fs::write(assets.join("main.js"), "export {};\n").expect("write JS asset");
+        fs::write(stage.join("webroot/index.html"), html).expect("write index");
+    }
+
+    #[test]
+    fn script_count_requires_a_real_script_tag() {
+        assert_eq!(
+            count_script_tags("<SCRIPT type=module></SCRIPT><scripture></scripture>"),
+            1
+        );
+        assert_eq!(count_script_tags("<scripture></scripture>"), 0);
+    }
+
+    #[test]
+    fn webroot_requires_script_and_both_kernelsu_stylesheets() {
+        let stage = TempDir::new();
+        write_webroot(stage.path(), VALID_INDEX);
+        assert!(assert_webroot_present(stage.path()).is_ok());
+
+        for (missing, html) in [
+            (
+                "script",
+                VALID_INDEX.replace("<script type=", "<scripture type="),
+            ),
+            (
+                "internal/colors.css",
+                VALID_INDEX.replace("internal/colors.css", "colors.css"),
+            ),
+            (
+                "internal/insets.css",
+                VALID_INDEX.replace("internal/insets.css", "insets.css"),
+            ),
+            (
+                "crossorigin",
+                VALID_INDEX.replace(
+                    "type=\"module\"",
+                    "type=\"module\" crossorigin=\"anonymous\"",
+                ),
+            ),
+        ] {
+            let case = TempDir::new();
+            write_webroot(case.path(), &html);
+            let error = assert_webroot_present(case.path()).unwrap_err().to_string();
+            assert!(
+                error.contains(missing),
+                "expected {missing:?}, got {error:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn pack_rejects_apks_and_embedded_build_or_git_trees() {
+        for forbidden in [
+            "nested/package/node_modules/pkg/index.js",
+            "native/target/debug/hyperpower",
+            ".git/config",
+        ] {
+            let stage = TempDir::new();
+            let path = stage.path().join(forbidden);
+            fs::create_dir_all(path.parent().expect("parent")).expect("create tree");
+            fs::write(&path, "fixture").expect("write fixture");
+            assert!(
+                assert_no_forbidden_artifacts(stage.path()).is_err(),
+                "expected {forbidden} to be rejected"
+            );
+        }
+
+        let apk_stage = TempDir::new();
+        fs::write(apk_stage.path().join("bundle.APK"), "fixture").expect("write APK");
+        assert!(assert_no_forbidden_artifacts(apk_stage.path()).is_err());
+    }
+
+    #[test]
+    fn pack_allows_names_that_only_contain_forbidden_tokens() {
+        let stage = TempDir::new();
+        let file = stage
+            .path()
+            .join("assets/targeting/node_modules-not/keep.apk.txt");
+        fs::create_dir_all(file.parent().expect("parent")).expect("create tree");
+        fs::write(&file, "fixture").expect("write fixture");
+        assert!(assert_no_forbidden_artifacts(stage.path()).is_ok());
+    }
+
+    /// zip 必须显式写入执行位，否则解包后 `bin/hyperpower` 是 0644
+    #[test]
+    fn zip_writes_executable_mode_for_binaries_and_scripts() {
+        use super::{make_zip, zip_unix_mode};
+
+        assert_eq!(zip_unix_mode(Path::new("bin"), true), 0o755);
+        assert_eq!(zip_unix_mode(Path::new("bin/hyperpower"), false), 0o755);
+        assert_eq!(zip_unix_mode(Path::new("service.sh"), false), 0o755);
+        assert_eq!(zip_unix_mode(Path::new("defaults/config.json"), false), 0o644);
+        assert_eq!(zip_unix_mode(Path::new("webroot/index.html"), false), 0o644);
+
+        let stage = TempDir::new();
+        fs::create_dir_all(stage.path().join("bin")).expect("create bin");
+        fs::write(stage.path().join("bin/hyperpower"), "fixture").expect("write bin");
+        fs::create_dir_all(stage.path().join("webroot")).expect("create webroot");
+        fs::write(stage.path().join("webroot/index.html"), "fixture").expect("write html");
+        let zip_path = stage.path().join("out.zip");
+        make_zip(stage.path(), &zip_path).expect("make zip");
+
+        let file = fs::File::open(&zip_path).expect("open zip");
+        let mut archive = zip::ZipArchive::new(file).expect("read zip");
+        for index in 0..archive.len() {
+            let entry = archive.by_index(index).expect("entry");
+            let mode = entry
+                .unix_mode()
+                .expect("zip 条目必须带 Unix 权限") & 0o777;
+            let name = entry.name();
+            let expected = if entry.is_dir() || name == "bin/hyperpower" {
+                0o755
+            } else {
+                0o644
+            };
+            assert_eq!(mode, expected, "{name} 权限错误");
+        }
+    }
 }

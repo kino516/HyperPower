@@ -19,7 +19,7 @@
 use hyperpower_ipc::device::EffectiveProfile;
 use serde_json::{json, Value};
 
-use hyperpower_core::config::{Actuator, Mode, CURR_MAX_UA};
+use hyperpower_core::config::{Actuator, Mode, SensorSource, CURR_MAX_UA};
 use hyperpower_core::{Decision, Reason, Sample, State};
 
 use crate::config_store::ConfigStore;
@@ -66,6 +66,53 @@ pub const NIGHT_RETRY_BACKOFF_S: i64 = 300;
 /// `1792554354~1792554369`：充电开始 34 秒后温控自废）。
 fn gear_verified(read_back: i64, target: u8) -> bool {
     read_back >= i64::from(target)
+}
+
+/// 常规档位切换是否需要等待 `control.shift_s`；安全/释放动作永不延迟。
+fn should_defer_gear_change(
+    current: u8,
+    requested: u8,
+    reason: Reason,
+    release: bool,
+    last_change_s: Option<i64>,
+    now_s: i64,
+    shift_s: u32,
+) -> bool {
+    if current == requested
+        || release
+        || shift_s == 0
+        || matches!(reason, Reason::HardProtect | Reason::VirtGuard)
+    {
+        return false;
+    }
+    let Some(last) = last_change_s else {
+        return false;
+    };
+    now_s.saturating_sub(last) < i64::from(shift_s)
+}
+
+/// 应用功率闭环稳定期；配置值为0时完全关闭，最大60秒。
+fn apply_power_settle(
+    decision: &mut Decision,
+    previous_cap_ua: Option<i32>,
+    now_s: i64,
+    configured_s: u32,
+    settle_until_s: &mut i64,
+) {
+    if decision.reason != Reason::PowerLimit {
+        return;
+    }
+
+    let settle_s = i64::from(configured_s.min(60));
+    let changed = decision.power_cap_ua.is_some() && decision.power_cap_ua != previous_cap_ua;
+    if changed && now_s >= *settle_until_s {
+        *settle_until_s = now_s + settle_s;
+    } else if now_s < *settle_until_s {
+        if let Some(held) = previous_cap_ua {
+            decision.curr_ua = held;
+            decision.power_cap_ua = Some(held);
+        }
+    }
 }
 
 /// 采样结果
@@ -145,6 +192,14 @@ pub struct Engine {
     pub server: Option<crate::server::ControlServer>,
     /// 本次运行的起始时刻（单调秒）
     pub started_at_s: i64,
+    /// 上一拍有效采样时刻（单调秒），用于按真实秒数累计超温延迟
+    last_sample_s: Option<i64>,
+    /// 上一拍是否超过当前传感器的收紧阈值
+    last_sample_hot: bool,
+    /// 计时所用配置；传感器/阈值变更后重启连续计时
+    last_sample_condition: Option<(SensorSource, f32)>,
+    /// 上一次成功应用档位变化的单调时刻（秒），用于 `control.shift_s`
+    last_gear_change_s: Option<i64>,
     /// 已完成的拍数
     pub ticks: u64,
     /// 采样连续失败次数
@@ -240,7 +295,7 @@ pub struct Engine {
     /// 但驱动/官方策略仍可能在任何时刻把节点回填成上限。这条检查是**第二道防线**：
     /// 收紧后回读一次，若读到接近上限就上报一次（每场充电一条，不刷屏）。
     pub backfill_warned: bool,
-    /// **功率闭环稳定期**截止拍号（消费 `control.stabilize_s`）
+    /// **功率闭环稳定期**截止单调时刻（秒，消费 `control.stabilize_s`）
     ///
     /// # 为什么需要（2026-11-21 真机实测，K90 Pro Max，目标 18 W）
     ///
@@ -391,6 +446,10 @@ impl Engine {
             #[cfg(unix)]
             server: None,
             started_at_s: init.now_s,
+            last_sample_s: None,
+            last_sample_hot: false,
+            last_sample_condition: None,
+            last_gear_change_s: None,
             ticks: 0,
             read_failures: 0,
             write_failures: 0,
@@ -491,11 +550,11 @@ impl Engine {
         )
     }
 
-    /// 交回官方时用的电流上限（本机实测值；拿不到则用保守值）
+    /// 交回官方时用的电流上限（合并档案值与本场写探学到的能力值）
     pub fn release_curr_ua(&self) -> i32 {
-        let c = &self.profile.profile.capabilities;
-        if c.current.max_ua > 0 {
-            c.current.max_ua
+        let max_ua = self.caps().current.max_ua;
+        if max_ua > 0 {
+            max_ua
         } else {
             700_000
         }
@@ -600,6 +659,10 @@ impl Engine {
         // ② 采样
         let outcome = self.sample();
         let Some(sample) = outcome.sample else {
+            self.state.over_temp_s = 0;
+            self.last_sample_s = None;
+            self.last_sample_hot = false;
+            self.last_sample_condition = None;
             self.read_failures = self.read_failures.saturating_add(1);
             let msg = outcome.error.unwrap_or_else(|| "采样失败".to_string());
             if self.read_failures == 1 || self.read_failures % 10 == 0 {
@@ -628,6 +691,10 @@ impl Engine {
         let was_charging = self.last_charging;
         self.last_charging = sample.status.is_active();
         if sample.status.is_active() && !was_charging {
+            self.state.over_temp_s = 0;
+            self.last_sample_s = None;
+            self.last_sample_hot = false;
+            self.last_sample_condition = None;
             self.reset_release_latch(&sample);
         }
 
@@ -635,9 +702,12 @@ impl Engine {
         let cfg = match self.cfg.to_core() {
             Ok(c) => c,
             Err(e) => {
+                self.state.over_temp_s = 0;
+                self.last_sample_s = None;
+                self.last_sample_hot = false;
+                self.last_sample_condition = None;
                 rep.errors.push(e.to_string());
                 self.events.emit(kind::CONFIG, &e.to_string(), json!({}));
-                rep.addons_ran = self.tick_addons(now_s);
                 self.write_snapshot(now_s, false);
                 return rep;
             }
@@ -723,15 +793,51 @@ impl Engine {
         let mut decision = match hyperpower_core::decide_with(&sample, &cfg, &self.state, &caps) {
             Ok(d) => d,
             Err(e) => {
+                self.state.over_temp_s = 0;
+                self.last_sample_s = None;
+                self.last_sample_hot = false;
+                self.last_sample_condition = None;
                 rep.errors.push(e.to_string());
                 self.events
                     .emit(kind::CONFIG, &format!("配置校验失败：{e}"), json!({}));
-                rep.addons_ran = self.tick_addons(now_s);
                 self.write_snapshot(now_s, false);
                 return rep;
             }
         };
+        if should_defer_gear_change(
+            self.state.gear,
+            decision.gear,
+            decision.reason,
+            decision.release,
+            self.last_gear_change_s,
+            now_s,
+            self.cfg.get_u32("control.shift_s"),
+        ) {
+            // 常规调档防抖：保留当前档位，仅继续应用本拍电流控制。
+            decision.gear = self.state.gear;
+        }
         rep.reason = Some(decision.reason);
+        let control_temp_c = match cfg.sensor {
+            SensorSource::Cell => sample.temp_c,
+            SensorSource::Virt => sample.virt_c.unwrap_or(sample.temp_c),
+        };
+        let same_condition = self
+            .last_sample_condition
+            .is_some_and(|(sensor, threshold)| {
+                sensor == cfg.sensor && threshold == cfg.tighten_temp
+            });
+        let elapsed_s = if same_condition && self.last_sample_hot {
+            self.last_sample_s
+                .map(|last| u32::try_from(now_s.saturating_sub(last).max(0)).unwrap_or(u32::MAX))
+                .unwrap_or(0)
+        } else {
+            0
+        };
+        self.last_sample_s = Some(now_s);
+        self.last_sample_hot = sample.status.is_active()
+            && control_temp_c.is_finite()
+            && control_temp_c >= cfg.tighten_temp;
+        self.last_sample_condition = Some((cfg.sensor, cfg.tighten_temp));
 
         // ③-b 功率闭环**稳定期**（消费 `control.stabilize_s` —— 此前是死键）
         //
@@ -745,23 +851,13 @@ impl Engine {
         // | `PowerLimit` + 目标变了 + 不在稳定期 | 采用新目标，**开启**稳定期 |
         // | `PowerLimit` + 在稳定期内 | **沿用上一拍目标**（不追） |
         // | `Normal` / `Tighten` / 硬保护 | 原样执行（安全路径不延迟） |
-        if matches!(decision.reason, Reason::PowerLimit) {
-            // ⚠️ 上限 3 秒：再长就只是"反应迟钝"，而不是"等硬件稳定"。
-            //    实测硬件（PPS 协商 + 电荷泵）的响应在 1~2 秒内完成。
-            let settle_s = i64::from(self.cfg.get_u32("control.stabilize_s").clamp(1, 3));
-            let changed =
-                decision.power_cap_ua.is_some() && decision.power_cap_ua != self.state.power_cap_ua;
-            if changed && now_s >= self.power_settle_until_s {
-                // 新目标 ⇒ 放行，并让硬件安静 settle_s **秒**再评估
-                self.power_settle_until_s = now_s + settle_s;
-            } else if now_s < self.power_settle_until_s {
-                // 稳定期内 ⇒ 沿用上一拍的目标值，避免追着硬件跑
-                if let Some(held) = self.state.power_cap_ua {
-                    decision.curr_ua = held;
-                    decision.power_cap_ua = Some(held);
-                }
-            }
-        }
+        apply_power_settle(
+            &mut decision,
+            self.state.power_cap_ua,
+            now_s,
+            self.cfg.get_u32("control.stabilize_s"),
+            &mut self.power_settle_until_s,
+        );
 
         // ④ 写入
         //
@@ -778,6 +874,7 @@ impl Engine {
             decision.should_write = false;
         }
         self.soc_hold_active = soc_hold;
+        let mut control_applied = false;
 
         // 🔴 安全路径**永不受 `released` 限制**（2026-11-01 审计 H-01）
         //
@@ -791,13 +888,25 @@ impl Engine {
             let (wrote, verified, err) = self.apply(&sample, &decision);
             rep.wrote = wrote;
             rep.verified = verified;
+            control_applied = wrote && verified && err.is_none();
             if let Some(e) = err {
                 rep.errors.push(e);
             }
         }
+        if control_applied && decision.gear != self.state.gear {
+            self.last_gear_change_s = Some(now_s);
+        }
 
-        // 状态迁移（计拍阈值取自**配置**，见 next_state 文档）
-        self.state = next_state(&self.state, &sample, &decision, cfg.tighten_temp);
+        // 状态迁移（超温按实际秒数累计，阈值与传感器取自**配置**）
+        self.state = next_state(
+            &self.state,
+            &sample,
+            &decision,
+            cfg.tighten_temp,
+            cfg.sensor,
+            elapsed_s,
+            control_applied,
+        );
 
         // 相位变化记为事件（稀疏，有价值）
         if decision.phase != prev_phase {
@@ -1365,8 +1474,6 @@ impl Engine {
     ///
     /// 返回 `(是否写了, 是否校验通过, 错误)`
     fn apply(&mut self, sample: &Sample, decision: &Decision) -> (bool, bool, Option<String>) {
-        let prev = (self.state.gear, self.state.curr_ua);
-
         let result = if decision.release {
             self.curr_opened = false;
             // 交回官方 ⇒ 丢掉学到的电流上限，下次充电重新探
@@ -1429,7 +1536,7 @@ impl Engine {
                 // 要限制：每次都强制写精确目标
                 self.curr_opened = false;
                 self.nodes
-                    .apply_dual(decision.gear, decision.curr_ua, prev)
+                    .apply_dual(decision.gear, decision.curr_ua)
                     .map(|()| WriteOutcome::default())
             } else if self.curr_opened {
                 // 电流已放开：**不碰电流节点**（避免每 3 秒协商重置，见字段文档），
@@ -1512,7 +1619,7 @@ impl Engine {
             }
         } else {
             self.nodes
-                .apply_dual(decision.gear, decision.curr_ua, prev)
+                .apply_dual(decision.gear, decision.curr_ua)
                 .map(|()| WriteOutcome::default())
         };
 
@@ -1578,7 +1685,8 @@ impl Engine {
                 json!({ "failures": self.write_failures, "gear": decision.gear }),
             );
 
-            if self.write_failures >= FAIL_LIMIT && !self.released {
+            let safety_path = matches!(decision.reason, Reason::HardProtect | Reason::VirtGuard);
+            if self.write_failures >= FAIL_LIMIT && !self.released && !safety_path {
                 self.release_now("连续写入失败达阈值");
             }
             return (false, false, Some(msg));
@@ -1615,7 +1723,8 @@ impl Engine {
                     "read_back": actual,
                 }),
             );
-            if self.write_failures >= FAIL_LIMIT && !self.released {
+            let safety_path = matches!(decision.reason, Reason::HardProtect | Reason::VirtGuard);
+            if self.write_failures >= FAIL_LIMIT && !self.released && !safety_path {
                 self.release_now("档位回读连续更松达阈值");
             }
         }
@@ -1733,18 +1842,17 @@ impl Engine {
 
     /// 附加功能收尾（进程退出 / 交回官方时调用）
     ///
-    /// # 🔴 为什么必须有这条（2026-11-01 审计 H-02）
+    /// # 设计背景（2026-11-01 审计 H-02，后续已闭环）
     ///
-    /// `AddonRunner::release_all` 此前**全仓零调用**（死代码）。worker 收到
-    /// `SIGTERM` 时只做温控轴 `release_now`，附加功能一侧**从不收尾** ⇒
+    /// H-02 首次发现 `AddonRunner::release_all` 没有调用点；现在 worker
+    /// 收到退出信号时会调用本方法（`worker.rs:697`），卸载脚本也会独立还原
+    /// 相关节点（`module/src/uninstall.sh:368-409`），形成退出与卸载两层收尾。
     ///
-    /// | 节点 | 谁写的 | 不还原的后果 |
+    /// | 节点 | 谁写的 | 未还原的后果 |
     /// |---|---|---|
     /// | `fake_soc` | `soc_limit` | 电池图标停在虚假电量 |
     /// | `charge_control_en` | `soc_limit` | 标准框架上限一直有效，用户充不满 |
     /// | `pd_verifed` | `pps` | 驱动跳过认证的状态残留 |
-    ///
-    /// 而 `uninstall.sh` 对这三个节点也零恢复（见 H-03），⇒ 没有任何一层兜底。
     ///
     /// 收尾是**尽力而为**：单个 addon 报错只告警，不阻塞退出流程
     /// （进程都要没了，卡在收尾里没有意义）。
@@ -1834,7 +1942,30 @@ impl Engine {
     /// 会让内核驱动死锁，把调用线程拖进 `D` 状态（不可中断）。
     /// 那样整个温控主循环会一起停摆，违背"附加功能与温控不搅在一起"。
     /// 详见 [`crate::io_watchdog`]。
+    fn addon_ticks_allowed(&self) -> bool {
+        Self::addon_tick_allowed(
+            self.cfg.get_bool("enabled"),
+            self.cfg.get_bool("observe_only"),
+            self.profile.profile.capabilities.detected,
+            self.cfg.to_core().is_ok(),
+        )
+    }
+
+    fn addon_tick_allowed(
+        enabled: bool,
+        observe_only: bool,
+        detected: bool,
+        config_valid: bool,
+    ) -> bool {
+        enabled && !observe_only && detected && config_valid
+    }
+
     fn tick_addons(&mut self, now_s: i64) -> Vec<String> {
+        // addon 虽与温控决策独立，但必须遵守模块开关、observe_only、检测门禁；
+        // 配置非法时不产生附加功能的节点写入。
+        if !self.addon_ticks_allowed() {
+            return Vec::new();
+        }
         let ran = self.addons.tick_due(&mut self.addon_io, now_s);
 
         // I/O 被判定挂起 → 记一条醒目事件，并让用户知道该功能已停用
@@ -2130,49 +2261,47 @@ impl Engine {
 ///
 /// ⚠️ 内核是纯函数、**不修改**传入的 `State`；跨拍状态的维护是 I/O 层的职责
 /// （见 `hyperpower-core/src/state.rs` 文档）。
-///
-/// # 参数 `tighten_temp`（**必须来自配置**）
-///
-/// `over_temp_ticks` 是内核 `delay_s` 门禁的输入：只有它累积到 `delay_s`
-/// 才会真正收紧。**判据必须是用户配置的收紧温度**。
-///
-/// 真机踩过的坑：这里曾硬编码 `43.0`，导致
-///
-/// | 用户设的阈值 | 后果 |
-/// |---|---|
-/// | **低于** 43.0（如 38） | 计拍永不累加 ⇒ 永远停在 `DelayPending`，**永不收紧** |
-/// | **高于** 43.0 | 计拍提前开始累加 ⇒ 实际延迟比配置的短 |
-///
-/// 因此阈值必须作为参数传入，不得写死。
-fn next_state(prev: &State, sample: &Sample, d: &Decision, tighten_temp: f32) -> State {
+/// 温度源必须与内核的 `Config::sensor` 一致；`elapsed_s` 来自单调时钟，
+/// 所以 `delay_s` 按实际持续秒数累计，不依赖 worker 的轮询频率。
+/// `control_applied=false` 时保留上一拍已应用的档位/电流/功率上限，
+/// 避免把失败写入的目标伪装成设备当前状态。
+fn next_state(
+    prev: &State,
+    sample: &Sample,
+    d: &Decision,
+    tighten_temp: f32,
+    sensor: SensorSource,
+    elapsed_s: u32,
+    control_applied: bool,
+) -> State {
     let mut s = prev.clone();
     s.phase = d.phase;
-    s.gear = d.gear;
-    s.curr_ua = d.curr_ua;
+    if control_applied {
+        s.gear = d.gear;
+        s.curr_ua = d.curr_ua;
+        // 功率闭环状态只有目标成功应用后才提交；失败时保留上次有效目标。
+        s.power_cap_ua = d.power_cap_ua;
+    }
     s.tightening = matches!(
         d.phase,
         hyperpower_core::state::Phase::Tightening | hyperpower_core::state::Phase::HardProtect
     );
 
-    // 功率闭环状态：由决策算好、这里落盘
-    //
-    // ⚠️ 必须跨拍保留 —— 功率闭环是**比例校正**，每拍基于上一拍的
-    //    设定值按实测误差调整。丢了它就永远只能靠前馈公式，
-    //    误差无法收敛（详见 `decision::power_cap_curr` 的说明）。
-    s.power_cap_ua = d.power_cap_ua;
-
-    // 超温计拍：用于 delay_s 门禁（阈值为**配置值**，不得写死）
-    if sample.status.is_active() && sample.temp_c >= tighten_temp {
-        s.over_temp_ticks = s.over_temp_ticks.saturating_add(1);
+    let control_temp_c = match sensor {
+        SensorSource::Cell => sample.temp_c,
+        SensorSource::Virt => sample.virt_c.unwrap_or(sample.temp_c),
+    };
+    if sample.status.is_active() && control_temp_c.is_finite() && control_temp_c >= tighten_temp {
+        s.over_temp_s = s.over_temp_s.saturating_add(elapsed_s);
     } else {
-        s.over_temp_ticks = 0;
+        s.over_temp_s = 0;
     }
 
-    // 峰值温度：仅收紧期内记录
+    // 峰值温度：使用与决策相同的温度源，仅收紧期内记录。
     if s.tightening {
         s.peak_c = Some(match s.peak_c {
-            Some(p) if p > sample.temp_c => p,
-            _ => sample.temp_c,
+            Some(p) if p > control_temp_c => p,
+            _ => control_temp_c,
         });
     } else {
         s.peak_c = None;
@@ -2186,6 +2315,115 @@ mod tests {
     #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
     use super::*;
+
+    fn next_state_test(prev: &State, sample: &Sample, d: &Decision, tighten_temp: f32) -> State {
+        next_state(prev, sample, d, tighten_temp, SensorSource::Cell, 1, true)
+    }
+
+    #[test]
+    fn 调档最小间隔只延迟普通控制() {
+        assert!(should_defer_gear_change(
+            4,
+            8,
+            Reason::Tighten,
+            false,
+            Some(100),
+            105,
+            6,
+        ));
+        assert!(!should_defer_gear_change(
+            4,
+            8,
+            Reason::Tighten,
+            false,
+            Some(100),
+            106,
+            6,
+        ));
+        assert!(!should_defer_gear_change(
+            4,
+            8,
+            Reason::HardProtect,
+            false,
+            Some(100),
+            101,
+            6,
+        ));
+        assert!(!should_defer_gear_change(
+            4,
+            8,
+            Reason::Tighten,
+            true,
+            Some(100),
+            101,
+            6,
+        ));
+        assert!(!should_defer_gear_change(
+            4,
+            8,
+            Reason::Tighten,
+            false,
+            Some(100),
+            101,
+            0,
+        ));
+    }
+
+    #[test]
+    fn 稳定期配置零到六十秒均生效() {
+        let mut disabled = Decision {
+            should_write: true,
+            gear: 0,
+            curr_ua: 6_000_000,
+            release: false,
+            reason: Reason::PowerLimit,
+            phase: hyperpower_core::state::Phase::Normal,
+            power_cap_ua: Some(6_000_000),
+        };
+        let mut until = 0;
+        apply_power_settle(&mut disabled, Some(3_000_000), 100, 0, &mut until);
+        assert_eq!(until, 100, "0秒应关闭稳定期");
+        assert_eq!(disabled.curr_ua, 6_000_000, "关闭稳定期时采用新目标");
+
+        let mut first = Decision {
+            curr_ua: 6_000_000,
+            power_cap_ua: Some(6_000_000),
+            ..disabled.clone()
+        };
+        apply_power_settle(&mut first, Some(3_000_000), 100, 60, &mut until);
+        assert_eq!(until, 160, "60秒配置应保持完整时长");
+        assert_eq!(first.curr_ua, 6_000_000, "新目标首拍允许应用");
+
+        let mut during = Decision {
+            curr_ua: 7_000_000,
+            power_cap_ua: Some(7_000_000),
+            ..disabled
+        };
+        apply_power_settle(&mut during, Some(6_000_000), 101, 60, &mut until);
+        assert_eq!(during.curr_ua, 6_000_000, "稳定期内沿用上一拍目标");
+        assert_eq!(during.power_cap_ua, Some(6_000_000));
+    }
+
+    #[test]
+    fn addon全局门禁覆盖关闭观测未检测和非法配置() {
+        assert!(Engine::addon_tick_allowed(true, false, true, true));
+        assert!(
+            !Engine::addon_tick_allowed(false, false, true, true),
+            "模块关闭时不运行"
+        );
+        assert!(
+            !Engine::addon_tick_allowed(true, true, true, true),
+            "observe_only 时不运行"
+        );
+        assert!(
+            !Engine::addon_tick_allowed(true, false, false, true),
+            "未检测时不运行"
+        );
+        assert!(
+            !Engine::addon_tick_allowed(true, false, true, false),
+            "配置非法时不运行"
+        );
+    }
 
     #[test]
     fn 下一拍状态跟随决策() {
@@ -2207,23 +2445,23 @@ mod tests {
             phase: hyperpower_core::state::Phase::Tightening,
             power_cap_ua: None,
         };
-        let next = next_state(&prev, &sample, &d, 43.0);
+        let next = next_state_test(&prev, &sample, &d, 43.0);
         assert_eq!(next.gear, 12);
         assert_eq!(next.curr_ua, 500_000);
         assert!(next.tightening);
         assert_eq!(next.peak_c, Some(44.0));
-        assert!(next.over_temp_ticks > 0);
+        assert!(next.over_temp_s > 0);
     }
 
     // ────────────────────────────────────────────────────────────
-    //  计拍阈值必须跟随配置
+    //  超温秒数的阈值必须跟随配置和传感器选择
     //
     //  真机踩过的坑：这里曾硬编码 43.0，于是当用户把阈值设成 38 时，
     //  40.5℃ 的温度永远累加不到 delay_s，**永远卡在延迟门禁、永不收紧**。
     // ────────────────────────────────────────────────────────────
 
     #[test]
-    fn 计拍阈值低于四十三时仍能累加() {
+    fn 超温秒数阈值低于四十三时仍能累加() {
         let prev = State::default();
         let sample = Sample {
             temp_c: 40.5, // 高于 38 的配置阈值，但低于旧的硬编码 43
@@ -2243,20 +2481,20 @@ mod tests {
             power_cap_ua: None,
         };
 
-        // 配置阈值 38 ⇒ 40.5 属于"超温"，应当计拍
-        let next = next_state(&prev, &sample, &d, 38.0);
+        // 配置阈值 38 ⇒ 40.5 属于"超温"，本次模拟经过1秒
+        let next = next_state_test(&prev, &sample, &d, 38.0);
         assert_eq!(
-            next.over_temp_ticks, 1,
-            "阈值 38 时 40.5℃ 应被计入超温拍数（否则永远触发不了收紧）"
+            next.over_temp_s, 1,
+            "阈值 38 时 40.5℃ 应被累计为1秒超温（否则永远触发不了收紧）"
         );
 
-        // 配置阈值 45 ⇒ 40.5 不超温，不应计拍
-        let next = next_state(&prev, &sample, &d, 45.0);
-        assert_eq!(next.over_temp_ticks, 0, "阈值 45 时 40.5℃ 不算超温");
+        // 配置阈值 45 ⇒ 40.5 不超温，不应累计
+        let next = next_state_test(&prev, &sample, &d, 45.0);
+        assert_eq!(next.over_temp_s, 0, "阈值 45 时 40.5℃ 不算超温");
     }
 
     #[test]
-    fn 计拍阈值高于四十三时不会提前累加() {
+    fn 超温秒数阈值高于四十三时不会提前累加() {
         let prev = State::default();
         let sample = Sample {
             temp_c: 44.0, // 高于旧硬编码的 43，但低于配置的 45
@@ -2275,11 +2513,70 @@ mod tests {
             phase: hyperpower_core::state::Phase::Normal,
             power_cap_ua: None,
         };
-        let next = next_state(&prev, &sample, &d, 45.0);
+        let next = next_state_test(&prev, &sample, &d, 45.0);
         assert_eq!(
-            next.over_temp_ticks, 0,
-            "阈值 45 时 44℃ 不该计拍（否则实际延迟会短于配置）"
+            next.over_temp_s, 0,
+            "阈值 45 时 44℃ 不应累计（否则实际延迟会短于配置）"
         );
+    }
+
+    #[test]
+    fn 超温累计使用所选传感器并按实际秒数() {
+        let prev = State::default();
+        let sample = Sample {
+            temp_c: 40.0,
+            virt_c: Some(44.0),
+            current_ua: 5_000_000,
+            voltage_uv: 4_000_000,
+            soc: 50,
+            status: hyperpower_core::ChargingStatus::Charging,
+        };
+        let d = Decision {
+            should_write: false,
+            gear: 0,
+            curr_ua: 5_000_000,
+            release: false,
+            reason: Reason::DelayPending,
+            phase: hyperpower_core::state::Phase::Normal,
+            power_cap_ua: None,
+        };
+        let virt = next_state(&prev, &sample, &d, 43.0, SensorSource::Virt, 3, false);
+        assert_eq!(virt.over_temp_s, 3, "虚拟传感器超过阈值3秒应累计3秒");
+        assert_eq!(virt.gear, prev.gear, "未应用写入不得覆盖档位状态");
+
+        let cell = next_state(&prev, &sample, &d, 43.0, SensorSource::Cell, 3, false);
+        assert_eq!(cell.over_temp_s, 0, "Cell温度低于阈值，不应累计");
+    }
+
+    #[test]
+    fn 写入失败时保留上次已应用的控制目标() {
+        let prev = State {
+            gear: 3,
+            curr_ua: 5_000_000,
+            power_cap_ua: Some(4_000_000),
+            ..State::default()
+        };
+        let sample = Sample {
+            temp_c: 50.0,
+            virt_c: None,
+            current_ua: 5_000_000,
+            voltage_uv: 4_000_000,
+            soc: 50,
+            status: hyperpower_core::ChargingStatus::Charging,
+        };
+        let d = Decision {
+            should_write: true,
+            gear: 15,
+            curr_ua: 700_000,
+            release: false,
+            reason: Reason::HardProtect,
+            phase: hyperpower_core::state::Phase::HardProtect,
+            power_cap_ua: Some(1_000_000),
+        };
+        let next = next_state(&prev, &sample, &d, 43.0, SensorSource::Cell, 3, false);
+        assert_eq!(next.gear, prev.gear);
+        assert_eq!(next.curr_ua, prev.curr_ua);
+        assert_eq!(next.power_cap_ua, prev.power_cap_ua);
     }
 
     #[test]
@@ -2302,15 +2599,15 @@ mod tests {
             phase: hyperpower_core::state::Phase::Normal,
             power_cap_ua: None,
         };
-        let next = next_state(&prev, &sample, &d, 43.0);
+        let next = next_state_test(&prev, &sample, &d, 43.0);
         assert_eq!(next.peak_c, None, "非收紧期不该有峰值");
-        assert_eq!(next.over_temp_ticks, 0);
+        assert_eq!(next.over_temp_s, 0);
     }
 
     #[test]
-    fn 未充电时超温计拍归零() {
+    fn 未充电时超温秒数归零() {
         let prev = State {
-            over_temp_ticks: 10,
+            over_temp_s: 10,
             ..State::default()
         };
         let sample = Sample {
@@ -2330,7 +2627,7 @@ mod tests {
             phase: hyperpower_core::state::Phase::Idle,
             power_cap_ua: None,
         };
-        assert_eq!(next_state(&prev, &sample, &d, 43.0).over_temp_ticks, 0);
+        assert_eq!(next_state_test(&prev, &sample, &d, 43.0).over_temp_s, 0);
     }
 
     #[test]
@@ -2922,6 +3219,22 @@ mod tests {
         });
     }
 
+    #[test]
+    fn release电流上限合并档案值与学习值() {
+        let fake = FakeSysfs::new("release_learned_curr");
+        with_fake_root(&fake.root, || {
+            let mut engine = engine_on_with_curr(&fake, Some(6_000_000));
+            assert_eq!(engine.release_curr_ua(), 6_000_000);
+
+            engine.learned_curr_max = Some(12_300_000);
+            assert_eq!(
+                engine.release_curr_ua(),
+                12_300_000,
+                "交回官方应使用本场写探确认过的能力上限"
+            );
+        });
+    }
+
     /// 🔴 2026-10-31：首次放开写**档案上限**，不写 30A 物理常量
     ///
     /// 旧实现每次从"非充电"回到"充电"都会 `release_control(gear_open, CURR_MAX_UA)`，
@@ -3267,13 +3580,12 @@ mod tests {
     }
 
     // ────────────────────────────────────────────────────────────
-    //  配置阈值必须贯穿到闭环（真机踩坑回归测试）
+    //  配置温度源/阈值与真实秒数必须贯穿到闭环（真机踩坑回归测试）
     //
     //  真机现象：把收紧阈值设成 38℃ 后，温度稳定在 40.5℃（已超阈值），
     //  模块却始终停在 normal 一动不动。
     //
-    //  根因：延迟门禁的"超温计拍"硬编码了 43.0 ——
-    //  阈值低于 43 时计拍永不累加 ⇒ 永远卡在 DelayPending ⇒ 永不收紧。
+    //  根因：延迟门禁曾使用硬编码阈值；修正后按所选传感器与实时时钟累计。
     // ────────────────────────────────────────────────────────────
 
     #[test]
@@ -3925,6 +4237,37 @@ mod tests {
         });
     }
 
+    #[test]
+    fn 端到端_硬保护连续写失败时不得交回官方() {
+        let fake = FakeSysfs::new("hardprotect_write_failure");
+        fake.write("sys/class/power_supply/battery/temp", "500");
+        let curr_path = fake.path("sys/class/xm_power/charger/charger_thermal/wired_chg_curr");
+
+        with_fake_root(&fake.root, || {
+            let mut engine = engine_on(&fake);
+            std::fs::remove_file(&curr_path).expect("移除假电流节点");
+            std::fs::create_dir(&curr_path).expect("用目录模拟不可写电流节点");
+
+            for i in 0..FAIL_LIMIT {
+                let rep = engine.step(1000 + i64::from(i));
+                assert_eq!(rep.reason, Some(Reason::HardProtect));
+                assert!(!rep.errors.is_empty(), "失败必须留痕");
+            }
+
+            assert!(engine.write_failures >= FAIL_LIMIT);
+            assert!(
+                !engine.released,
+                "HardProtect 写入失败不能触发 release 放开保护节点"
+            );
+            assert_eq!(engine.state.gear, 0, "失败的硬保护档位不能冒充已应用状态");
+            assert_eq!(
+                engine.state.curr_ua, 0,
+                "失败的硬保护电流不能冒充已应用状态"
+            );
+            assert_eq!(engine.state.power_cap_ua, None, "失败拍不得提交闭环上限");
+        });
+    }
+
     // ────────────────────────────────────────────────────────────
     //  充电历史（**纯观测** —— 不得影响温控）
     // ────────────────────────────────────────────────────────────
@@ -4168,6 +4511,43 @@ mod tests {
                 "决策 B：功能关闭时对该节点**零写入**"
             );
         });
+    }
+
+    #[test]
+    fn 端到端_全局门禁关闭只观测或未检测时附加功能零写入() {
+        for (tag, gate) in [
+            ("module_disabled", "enabled"),
+            ("observe_only", "observe_only"),
+            ("not_detected", "detected"),
+        ] {
+            let fake = FakeSysfs::new(tag);
+            fake.write("sys/class/xm_power/charger/smart_charge/soc_limit", "80");
+            with_fake_root(&fake.root, || {
+                let mut engine = engine_on(&fake);
+                engine.cfg.set("limit.enabled", "true").unwrap();
+                engine.cfg.set("limit.soc", "85").unwrap();
+                match gate {
+                    "enabled" => engine.cfg.set("enabled", "false").unwrap(),
+                    "observe_only" => engine.cfg.set("observe_only", "true").unwrap(),
+                    "detected" => engine.profile.profile.capabilities.detected = false,
+                    _ => unreachable!("测试门禁标签必须穷尽"),
+                }
+                crate::addon_host::reload_config(&mut engine.addons, &engine.cfg);
+                engine.addons.probe_all(&mut engine.addon_io);
+
+                let report = engine.step(1000);
+                assert!(
+                    report.addons_ran.is_empty(),
+                    "{tag} 门禁不通过时不得调度 addon，实得 {:?}",
+                    report.addons_ran
+                );
+                assert_eq!(
+                    fake.read("sys/class/xm_power/charger/smart_charge/smart_chg"),
+                    "80",
+                    "{tag} 门禁不通过时 SOC 控制字必须保持原值"
+                );
+            });
+        }
     }
 
     // ────────────────────────────────────────────────────────────

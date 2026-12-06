@@ -351,8 +351,10 @@ fn webui() -> Result<()> {
     //
     // 上面 `remove_dir_all` + `copy_dir` 的组合有个静默失效模式：
     // 删成功、拷失败（或拷到一半被中断）⇒ 产出空目录，
-    // 而后续 `pack` **不检查** webroot 内容，于是打出一个
-    // "安装成功但 WebUI 全白"的包。
+    // 于是打出一个"安装成功但 WebUI 全白"的包。
+    //
+    // 2026-12-06 起 `pack` 也会校验 webroot（index + script + assets
+    // + 两条 KernelSU 样式表），这里是**第一道**更早的门禁。
     //
     // 这里显式核对，把问题挡在打包之前。
     let copied = count_files(&target);
@@ -771,6 +773,16 @@ fn push(dest: &str) -> Result<()> {
     Ok(())
 }
 
+/// 将单个参数安全地引用为 POSIX shell 单引号参数。
+fn quote_posix_shell_arg(value: &str) -> String {
+    format!("'{}'", value.replace('\'', r"'\''"))
+}
+
+/// 把完整安装命令作为一个参数交给远端 `su -c`。
+fn remote_su_command(command: &str) -> String {
+    format!("su -c {}", quote_posix_shell_arg(command))
+}
+
 /// 经管理器安装
 fn install(via: Installer) -> Result<()> {
     let root = repo_root()?;
@@ -783,9 +795,11 @@ fn install(via: Installer) -> Result<()> {
         Installer::Magisk => format!("magisk --install-module {modpath}"),
     };
 
-    println!("==> adb shell su -c '{cmd}'");
+    let remote_cmd = remote_su_command(&cmd);
+    println!("==> adb shell {remote_cmd}");
     let status = Command::new("adb")
-        .args(["shell", "su", "-c", &cmd])
+        .arg("shell")
+        .arg(&remote_cmd)
         .status()
         .context("执行安装命令失败")?;
     if !status.success() {
@@ -798,7 +812,18 @@ fn install(via: Installer) -> Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use super::{has_crossorigin_attr, illegal_comment_sequences};
+    use super::{
+        has_crossorigin_attr, illegal_comment_sequences, quote_posix_shell_arg, remote_su_command,
+    };
+
+    #[test]
+    fn su_c_安装命令作为一个远端参数并正确转义() {
+        assert_eq!(
+            remote_su_command("ksud module install /data/local/tmp/HyperPower-v1.2.0.zip"),
+            "su -c 'ksud module install /data/local/tmp/HyperPower-v1.2.0.zip'"
+        );
+        assert_eq!(quote_posix_shell_arg("a'b"), r"'a'\''b'");
+    }
 
     #[test]
     fn 检出真实的_crossorigin_属性() {
